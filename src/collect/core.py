@@ -179,8 +179,19 @@ class Collect:
             progress = (live.get('progress') if live is not None else None) or job.get('progress') or {}
             # A task with no measurable units is still a current task: total=0
             # is the indeterminate state, not a reason to hide the work.
-            tasks.append({'label': job['source_id'], 'done': progress.get('done', 0),
-                          'total': progress.get('total', 0), 'at': progress.get('at')})
+            # ``records`` is the rows actually written so far, accumulated per
+            # batch at publish time. It is the honest evidence that a gap is
+            # closing: ``coverage_pending`` is only settled once, when the whole
+            # market run ends, so it stays frozen while a backfill is in flight.
+            # Identifiers are for machines; display names are for people. The
+            # registry already carries the Chinese name, so show it and keep
+            # the raw id nearby for diagnosis. Fall back when unregistered.
+            source = sources.get(job['source_id'], {})
+            name = source.get('name') or job['source_id']
+            tasks.append({'label': name, 'id': job['source_id'],
+                          'done': progress.get('done', 0),
+                          'total': progress.get('total', 0), 'at': progress.get('at'),
+                          'records': live.get('records', 0) if live is not None else 0})
             # Stall is read from the last progress checkpoint. An indeterminate
             # task (total=0) has no counter to go stale, so it is never stalled.
             at = progress.get('at')

@@ -90,8 +90,11 @@ function ModuleCard({item, onRefresh, busy, controls}: {
         const pct = measured ? Math.min(100, Math.round(task.done / task.total * 100)) : 0;
         return <div className="task-row" key={task.label}>
           <div className="task-head">
-            <span className="task-label" title={task.label}>{task.label}</span>
-            <span className="task-count">{measured ? `${task.done}/${task.total}` : '进行中'}</span>
+            <span className="task-label" title={task.id ? `${task.label} · ${task.id}` : task.label}>{task.label}</span>
+            <span className="task-count">
+              {measured ? `${task.done}/${task.total}` : '进行中'}
+              {!!task.records && <span className="task-written"> · 已补 {task.records.toLocaleString()} 行</span>}
+            </span>
           </div>
           {/* One reading, one bar. total=0 is indeterminate: omit aria-valuenow
               rather than claiming a false 0% for work we cannot measure. */}

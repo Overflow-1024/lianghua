@@ -328,8 +328,13 @@
 .task-head{display:flex;justify-content:space-between;gap:10px;font-size:11px;color:#6e6e73;margin-bottom:3px}
 .task-label,.task-count{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-inline-size:0}
 .task-count{font-variant-numeric:tabular-nums;flex:none;color:#1d1d1f}
+.task-written{color:#6e6e73;font-weight:400}
 .task-track{height:5px;border-radius:999px;background:#ececf0;overflow:hidden}
-.task-track>span{display:block;height:100%;border-radius:999px;background:var(--accent);transition:width .45s ease}
+/* The fill width is the truth and never animates beyond the measured value;
+   a soft pulse on the leading edge says "still working" when the counter is
+   slow. Apple HIG: a still indicator reads as a hung process. */
+.task-track>span{display:block;height:100%;border-radius:999px;background:var(--accent);transition:width .45s ease;animation:task-live 2s ease-in-out infinite}
+@keyframes task-live{50%{filter:brightness(1.18);box-shadow:0 0 5px var(--accent-soft)}}
 /* No total yet: show motion, not a dishonest 0% fill. */
 .task-track.indeterminate>span{width:100%;opacity:.55;background:linear-gradient(90deg,#eaf2fe,var(--accent),#eaf2fe);background-size:200% 100%;animation:task-sweep 1.8s linear infinite}
 @keyframes task-sweep{from{background-position:200% 0}to{background-position:-200% 0}}
@@ -346,6 +351,7 @@
    say "changed" without asking the user to tolerate motion. */
 @media (prefers-reduced-motion:reduce){
   .lamp.active,.lamp.queued,.stream-dot.live{animation:none}
-  .task-track.indeterminate>span{animation:none;opacity:.35}
+  .task-track>span,.task-track.indeterminate>span{animation:none}
+  .task-track.indeterminate>span{opacity:.35}
   .module-fact .num{animation:none;background:var(--accent-soft)}
 }

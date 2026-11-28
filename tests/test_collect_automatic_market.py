@@ -204,7 +204,8 @@ class AutomaticMarketTests(unittest.TestCase):
         events = card['events']
         # retry is still running: it is a task reading, never a finished fact.
         self.assertEqual({event.get('job_id') for event in events}, {'daily', 'quote-5'})
-        self.assertEqual([task['label'] for task in card['tasks']], ['prices'])
+        task, = card['tasks']
+        self.assertEqual((task['label'], task['id']), ('股票日线', 'prices'))
         failure = next(event for event in events if event['job_id'] == 'daily')
         self.assertEqual((failure['market'], failure['requested_end'], failure['data_as_of']),
                          ('TEST', '2026-11-10', '2026-11-09'))
@@ -1070,13 +1071,29 @@ class AutomaticMarketTests(unittest.TestCase):
                             'started_at': '2026-11-11T15:30:00',
                             'progress': {'done': 1, 'total': 100}})
         self.collect._jobs['active']['progress']['done'] = 37
+        # Rows written climb per batch; the frozen coverage total cannot show this.
+        self.collect._jobs['active']['records'] = 12840
         card = self.collect.console()[0]
         self.assertEqual(card['tasks'][0]['done'], 37)
         self.assertEqual(card['tasks'][0]['total'], 100)
+        self.assertEqual(card['tasks'][0]['records'], 12840)
         # A running snapshot must never be presented as a completed log fact.
         self.assertEqual(card['events'], [])
         # Reading the live counter must not mutate the saved snapshot.
         self.assertEqual(self.collect._console_active['active']['progress']['done'], 1)
+
+    def test_console_task_shows_the_display_name_and_keeps_the_id(self):
+        """Identifiers are for machines; the card speaks the user's language."""
+        self.collect.sources.register({
+            'id': 'named_source', 'name': '新浪 ETF 日线', 'method': 'fixture',
+            'frequency': 'daily', 'defaults': {}, 'params': {'key_fields': ['code']},
+        })
+        self.collect._save({'job_id': 'named', 'source_id': 'named_source', 'status': 'running',
+                            'started_at': '2026-11-11T15:30:00',
+                            'progress': {'done': 1, 'total': 10}})
+        task, = self.collect.console()[0]['tasks']
+        self.assertEqual(task['label'], '新浪 ETF 日线')
+        self.assertEqual(task['id'], 'named_source')
 
     def test_console_reports_a_stalled_checkpoint_without_touching_the_log(self):
         stale = (datetime.now() - timedelta(minutes=5)).isoformat()

@@ -7,8 +7,10 @@ export interface ConsoleModule {
   level: 'ok' | 'warn' | 'error' | 'idle';
   summary: string;
   facts: {label: string; value: string | number | null}[];
-  /** Current readings of work in flight. One task, one progress bar. */
-  tasks?: {label: string; done: number; total: number; at: string | null}[];
+  /** Current readings of work in flight. One task, one progress bar.
+   *  `label` is the human name; `id` is the stable machine identifier for diagnosis.
+   *  `records` is rows written so far — the live proof a data gap is closing. */
+  tasks?: {label: string; id?: string; done: number; total: number; at: string | null; records?: number}[];
   /** Facts that already happened. Append-only, newest last. */
   events: {
     at: string | null;

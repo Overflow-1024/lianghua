@@ -61,7 +61,7 @@ test('the data page observes one stream and writes only after user events', asyn
     detail:'从新浪采集 ETF 不复权日线完成，处理 1476 条',level:'ok'}],detail:'service.info'},
   {key:'collection',label:'行情采集 · 数据源',level:'ok',summary:'自动续采未开启 · 1 个数据源',facts:[
    {label:'自动续采',value:'未开启'},{label:'状态',value:'运行中'},{label:'排队等待',value:'2 个任务'}],
-   tasks:[{label:'新浪不复权日线',done:37,total:5204,at:null}],
+   tasks:[{label:'新浪不复权日线',id:'daily_sina',done:37,total:5204,at:null,records:12840}],
    events:[{at:'2026-11-28T09:12:07',label:'沪深',detail:'采集完成，处理 1476 条',level:'ok'}],detail:'collection.automatic'},
   {key:'research',label:'策略研究 · 回测',level:'ok',summary:'125 个策略 · 最近回测已完成',facts:[
    {label:'回测尝试',value:1202}],events:[],detail:'research.runs'},
@@ -92,6 +92,12 @@ test('the data page observes one stream and writes only after user events', asyn
   assert.ok(tree.nodes.some(node=>node.props.role==='progressbar'&&node.props['aria-valuenow']===37),
    'the current task exposes its live value to assistive tech');
   assert.ok(!tree.html.includes('event-bar'),'log lines must not carry progress bars');
+  // Rows written are the live proof the gap is closing; a frozen total alone
+  // makes a running backfill look stuck.
+  assert.ok(tree.html.includes('已补 ')&&tree.html.includes('12,840'),
+   'a live task shows how many rows it has written');
+  assert.ok(tree.html.includes('title="新浪不复权日线 · daily_sina"'),
+   'the display name is human but the machine id stays reachable');
   assert.ok(tree.html.includes('lamp ok active'),'an in-flight task animates its lamp');
   assert.ok(tree.html.includes('stream-dot live'),'the observation stream shows its own liveness');
   assert.ok(find(tree,'进入策略研究 · 回测'),'each live card can drill into its module');
@@ -120,6 +126,8 @@ test('console observation is one SSE stream, not a set of polled reads',async()=
  assert.match(css,/grid-template-columns:repeat\(2,minmax\(0,1fr\)\)/,'the board must lay out as two columns');
  assert.match(css,/prefers-reduced-motion:reduce/,'motion must have a static fallback');
  assert.match(css,/\.task-track\.indeterminate/,'an unmeasured task needs an indeterminate bar');
+ assert.match(css,/@keyframes task-live/,'a measured bar still pulses so it does not look hung');
+ assert.match(css,/\.task-track>span\{[^}]*animation:task-live/,'the pulse binds to the real fill');
  assert.ok(!css.includes('event-bar'),'log lines must not carry progress styling');
  assert.match(css,/transform:scale\(1\.32\)/,'the lamp must animate on the compositor');
  assert.match(css,/\.lamp\.queued\{animation:lamp-live 2\.8s/,'queued work needs its own slower cadence');
