@@ -1343,7 +1343,7 @@ class Methods:
         16.7M rows, and pulling a range across to build a Python set is what
         makes a coverage check cost more than the write it guards.
 
-        With no ``start`` each security resumes from its own last stored bar,
+        With no ``start`` each security is checked from its first stored bar,
         or from the last ``RESUME_WINDOW`` sessions when it has none. Returns
         ``None`` when the calendar cannot define the window -- a difference set
         exists only where a clock exists.
@@ -1398,7 +1398,7 @@ class Methods:
                  '  FROM (SELECT UNNEST(CAST(? AS VARCHAR[])) AS code) s']
         values = [list(symbols)]
         if resume and stored:
-            lines.append(f'  LEFT JOIN (SELECT code, max(date) AS stopped '
+            lines.append(f'  LEFT JOIN (SELECT code, min(date) AS first_day '
                          f'FROM {stored} GROUP BY 1) w ON w.code = s.code')
         if scope:
             lines.append(f'  LEFT JOIN {scope} f ON f.code = s.code')
@@ -1406,7 +1406,7 @@ class Methods:
                   '   AND e.session <= ?']
         values += [source.get('dataset_id', source['id']), last.isoformat()]
         lines.append('   AND e.session >= '
-                     + ('coalesce(w.stopped, CAST(? AS VARCHAR))' if resume and stored
+                     + ('coalesce(w.first_day, CAST(? AS VARCHAR))' if resume and stored
                         else 'CAST(? AS VARCHAR)'))
         values.append(lower)
         if scope:
@@ -1416,9 +1416,12 @@ class Methods:
             lines += ['), have AS (',
                       f'  SELECT code, date AS session FROM {stored}',
                       '  WHERE code IN (SELECT UNNEST(CAST(? AS VARCHAR[])))',
-                      '    AND date BETWEEN ? AND ?']
+                      '    AND date <= ?']
             lines += [f'    AND {self._sql_name(name)} IS NOT NULL' for name in wanted]
-            values += [list(symbols), lower, last.isoformat()]
+            values += [list(symbols), last.isoformat()]
+            if not resume:
+                lines.append('    AND date >= ?')
+                values.append(lower)
         else:
             lines += ['), have AS (', '  SELECT NULL::VARCHAR AS code, NULL::VARCHAR AS session '
                       'WHERE FALSE']
@@ -1436,6 +1439,30 @@ class Methods:
             for code in original.get(key, (key,)):
                 missing[code] = days
         return missing
+
+    def pending_days(self, source, codes, **interval):
+        """Exclude days with committed evidence that trading did not occur."""
+        with self.data.transaction(readonly=True):
+            missing = self.missing_days(source, codes, **interval)
+            if not missing:
+                return missing
+            dataset = source.get('dataset_id', source['id'])
+            try:
+                manifest = self.data.manifest(dataset)
+            except DataError as error:
+                if error.code != 'missing':
+                    raise
+                manifest = {}
+            confirmed = {}
+            for item in self.no_trade({**manifest, 'dataset_id': dataset}):
+                confirmed.setdefault(self._code_key(item['code']), []).append((item['start'], item['end']))
+            pending = {}
+            for code, days in missing.items():
+                intervals = confirmed.get(self._code_key(code), ())
+                days = [day for day in days if not any(left <= day <= right for left, right in intervals)]
+                if days:
+                    pending[code] = days
+            return pending
 
     def _security_scope(self):
         """The listing window per security, as a derived relation, or ``None``.
@@ -1461,21 +1488,14 @@ class Methods:
         if (not symbols or not fields or start > end or
                 any(not isinstance(value, str) or not value for value in (*symbols, *fields))):
             raise DataError('invalid_query', 'daily coverage arguments are invalid')
-        manifest = self.data.manifest(dataset)
         calendar = self.data.calendar(dataset)
         sessions = tuple(date.fromisoformat(str(value)) for value in calendar.get('sessions', ()))
         wanted_days = tuple(day for day in sessions if start <= day <= end)
-        missing = self.missing_days({'id': identity or dataset, 'storage_id': identity or dataset,
+        missing = self.pending_days({'id': identity or dataset, 'storage_id': identity or dataset,
                                      'dataset_id': dataset},
                                     symbols, start=start, end=end, fields=fields)
         if missing is None:
             raise DataError('missing_calendar', 'daily coverage needs a registered calendar')
-        for item in self.no_trade({**manifest, 'dataset_id': dataset}):
-            code = self._code_key(str(item.get('code')))
-            if code not in missing:
-                continue
-            missing[code] = [day for day in missing[code]
-                             if not item.get('start') <= day <= item.get('end')]
         absent = {symbol: missing.get(symbol, []) for symbol in symbols}
         calendar_complete = bool(sessions) and sessions[0] <= start <= end < sessions[-1]
         return {'dataset': dataset, 'start': start.isoformat(), 'end': end.isoformat(),
@@ -1507,6 +1527,8 @@ class Methods:
         rows = [row for row in packet['records'] if not rejected
                 or (normalize_security_id(row['code']) if daily else row.get('code')) not in rejected]
         rows = result.get('audit_rows', rows)
+        if source.get('data_type') == 'quotes':
+            result['data_as_of'] = max((row['data_at'] for row in rows), default=None)
         try:
             ref = result['ref']
             version = None if ref is None else (self.records(source, 0, 0)['snapshot_id'] if daily else ref.sha256)
@@ -1967,7 +1989,8 @@ class Methods:
                 }
                 if merged_calendar != current_calendar:
                     self.data.save_calendar(dataset_id, merged_calendar)
-        return {'ref': None, 'records': len(incoming), 'failures': []}
+        return {'ref': None, 'records': len(incoming), 'failures': [],
+                'data_as_of': max(row['date'] for row in incoming)}
 
     @staticmethod
     def _merge_daily_row(old, new, key, *, refresh=False):
@@ -2245,6 +2268,24 @@ class CollectionError(RuntimeError):
     def __init__(self, message, evidence=()):
         super().__init__(message)
         self.evidence = list(evidence)
+
+
+def source_block(error):
+    """Classify failures shared by the whole source, even through adapter wrappers."""
+    from urllib.error import HTTPError
+    from requests.exceptions import HTTPError as RequestsHTTPError, ProxyError
+
+    while error is not None:
+        if isinstance(error, PermissionError):
+            return 'permission_denied'
+        if isinstance(error, ProxyError):
+            return 'proxy_unavailable'
+        if (isinstance(error, HTTPError) and error.code == 401
+                or isinstance(error, RequestsHTTPError) and error.response is not None
+                and error.response.status_code == 401):
+            return 'permission_denied'
+        error = error.__cause__
+    return None
 
 
 def http(url, data=None):

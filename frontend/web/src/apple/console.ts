@@ -7,7 +7,15 @@ export interface ConsoleModule {
   level: 'ok' | 'warn' | 'error' | 'idle';
   summary: string;
   facts: {label: string; value: string | number | null}[];
-  events: {at: string | null; label: string; detail: string; level: string}[];
+  /** Current readings of work in flight. One task, one progress bar. */
+  tasks?: {label: string; done: number; total: number; at: string | null}[];
+  /** Facts that already happened. Append-only, newest last. */
+  events: {
+    at: string | null;
+    label: string;
+    detail: string;
+    level: string;
+  }[];
   detail: string;
 }
 
@@ -56,7 +64,6 @@ export function useConsole(enabled = true): ConsoleSnapshot {
       }
     });
     source.addEventListener('error', () => setStatus('retrying'));
-    source.onopen = () => setStatus('live');
     source.onerror = () => setStatus('retrying');
     return () => source.close();
   }, [enabled, injected]);

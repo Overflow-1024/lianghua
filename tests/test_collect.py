@@ -956,6 +956,32 @@ class CollectionTests(unittest.TestCase):
             collect.start()
             collect.close()
 
+    def test_close_is_bounded_and_idempotent_with_a_stuck_worker(self):
+        from collect.core import Collect
+        from collect.methods import Methods
+        from collect.sources import Sources
+
+        with tempfile.TemporaryDirectory() as root:
+            bus = DataBus(DataStore(Path(root)))
+            sources = Sources(bus)
+            methods = Methods(bus)
+            collect = Collect(sources, methods)
+            block = threading.Event()
+
+            def worker():
+                block.wait(10)
+
+            collect._workers['stuck'] = threading.Thread(target=worker, daemon=True)
+            collect._workers['stuck'].start()
+            started = time.monotonic()
+            collect.close()  # must not raise, even though the worker stays alive
+            self.assertLess(time.monotonic() - started, 6)
+            self.assertTrue(collect._shutdown_stuck, 'the stuck worker is reported')
+            collect.close()  # idempotent
+            block.set()
+            collect._workers['stuck'].join(2)
+            bus.close()
+
     def test_collect_releases_active_when_initial_save_fails(self):
         from collect.core import Collect
         from collect.methods import Methods

@@ -93,11 +93,18 @@ class RadarTests(unittest.TestCase):
                  'price': 2, 'amount': 999, 'volume': 150},
             ], keys=('code', 'data_at'))
             data.bind('snapshots', 'records', 'lake:observations')
+            radar = Radar(data)
             with patch('radar.datetime') as clock:
                 clock.now.return_value = NOW
                 clock.fromisoformat.side_effect = datetime.fromisoformat
                 clock.combine.side_effect = datetime.combine
-                result = Radar(data).handle('radar.scan', {'q': 'EXAMPLE'})
+                radar.handle('radar.scan', {})
+                result = radar.handle('radar.scan', {'q': 'EXAMPLE'})
+            with patch.object(data, 'scan', side_effect=AssertionError('console must not scan')):
+                status = radar.console()[0]
+            self.assertEqual(status['level'], 'warn')
+            self.assertIn({'label': '证券数', 'value': 2}, status['facts'])
+            self.assertIn({'label': '数据截至', 'value': NOW.isoformat()}, status['facts'])
             self.assertEqual(len(result['items']), 1)
             self.assertEqual(result['items'][0]['ratio'], 3)
             with self.assertRaises(ValueError):

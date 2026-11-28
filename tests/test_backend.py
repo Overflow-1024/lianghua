@@ -5,6 +5,7 @@ from datetime import date
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 
 from tests.history_fixture import make_snapshot
 
@@ -457,10 +458,14 @@ class ProtocolTests(unittest.TestCase):
             })
             from backend import Research
             saved = Research(bus).result('one')
+            job = port.handle('backtest.job', {}).data
 
         self.assertEqual(result.data["run_id"], "one")
         self.assertEqual(saved["trace"], result.data["trace"])
         self.assertEqual(saved["equity"], result.data["equity"])
+        self.assertEqual(job['status'], 'succeeded')
+        self.assertEqual(job['run_id'], 'one')
+        self.assertIsNone(job['result'])
 
     def test_a_long_backtest_is_submitted_as_a_job_and_read_back(self):
         # The transport allows twenty seconds per request; a backtest is minutes.
@@ -492,12 +497,119 @@ class ProtocolTests(unittest.TestCase):
             view = port.handle("backtest.job", {}).data
             by_id = port.handle("backtest.job", {"id": started.data["job_id"]}).data
             saved = Research(bus).result("one")
+            console = port.console()[0]
 
         self.assertEqual(started.kind, "operation")
         self.assertEqual(view["status"], "succeeded")
         self.assertEqual(view["result"]["run_id"], "one")
         self.assertEqual(by_id["job_id"], started.data["job_id"])
         self.assertEqual(saved["equity"], view["result"]["equity"])
+        self.assertIn('最近回测已完成', console['summary'])
+        self.assertNotIn('equity', str(console))
+
+    def test_system_console_reads_modules_independently(self):
+        from backend import build_backend
+
+        with TemporaryDirectory() as root:
+            port = build_backend(Path(root))
+            request = ui.UiRequest('console', 'system.console',
+                                   'urn:lianghua:ui:input:system.console:v1', {})
+            try:
+                collect = port._modules.sources.collect
+                collect.sources.register({'id': 'quotes', 'name': 'ETF 实时报价', 'provider': '新浪',
+                                          'method': 'fixture', 'data_type': 'quotes',
+                                          'frequency': 'snapshot', 'defaults': {},
+                                          'params': {'key_fields': ['code', 'data_at']}})
+                quote_at = '2026-11-11T07:00:00+00:00'
+                collect.methods.handlers['fixture'] = lambda *_: {
+                    'records': [{'code': 'sh.510300', 'data_at': quote_at, 'price': 4.0}],
+                    'raw': [], 'scope': {},
+                }
+                job = collect.run({'source_id': 'quotes'})
+                self.assertEqual(job['outcome'], 'succeeded', job)
+                result = asyncio.run(port.send(request))[0]
+                self.assertEqual(result.kind, 'resource')
+                modules = {row['key']: row for row in result.data['modules']}
+                self.assertEqual(list(modules), ['service', 'collection', 'research', 'radar'])
+                self.assertEqual(modules['service']['label'], '系统日志')
+                event, = modules['service']['events']
+                self.assertEqual(event, modules['collection']['events'][0])
+                self.assertEqual((event['job_id'], event['at'], event['data_as_of']),
+                                 (job['job_id'], job['finished_at'], quote_at))
+                self.assertIn('从新浪采集 ETF 实时报价成功，处理 1 条', event['detail'])
+                self.assertEqual(modules['research']['level'], 'idle')
+                self.assertEqual(modules['radar']['summary'], '尚未扫描')
+
+                def broken_reader():
+                    raise RuntimeError('data unavailable')
+
+                readers = [(key, label, detail, broken_reader if key == 'collection' else read)
+                           for key, label, detail, read in port._modules.commands._console]
+                with patch.object(port._modules.commands, '_console', readers):
+                    result = asyncio.run(port.send(request))[0]
+                self.assertEqual(result.kind, 'resource')
+                modules = {row['key']: row for row in result.data['modules']}
+                self.assertEqual(modules['collection']['level'], 'error')
+                self.assertEqual(modules['service']['level'], 'error')
+                self.assertEqual(modules['research']['level'], 'idle')
+                self.assertEqual(modules['radar']['summary'], '尚未扫描')
+            finally:
+                port.close()
+
+    def test_running_console_shares_a_snapshot_even_while_refresh_is_slow(self):
+        from threading import Event, Thread
+        from backend import CommandPort
+
+        entered, release, finished = Event(), Event(), Event()
+        calls, results = [], []
+
+        def read():
+            calls.append(1)
+            if len(calls) > 1:
+                entered.set()
+                release.wait(2)
+            return [{'key': 'test', 'level': 'ok', 'facts': [], 'events': []}]
+
+        port = CommandPort(".", None, None, console=(('test', '测试', 'test', read),))
+
+        def read_clients():
+            results.extend(port.handle('system.console', {}) for _ in range(5))
+            finished.set()
+
+        try:
+            if hasattr(port, 'start'):
+                port.start()
+            else:
+                port.handle('system.console', {})
+            worker = Thread(target=read_clients)
+            worker.start()
+            self.assertTrue(entered.wait(2))
+            self.assertTrue(finished.wait(.2), 'subscribers waited for the refresh')
+            self.assertEqual(len(calls), 2)
+            self.assertEqual(len({item['at'] for item in results}), 1)
+        finally:
+            release.set()
+            worker.join(3)
+            if hasattr(port, 'close'):
+                port.close()
+
+    def test_system_log_orders_only_by_when_events_happened(self):
+        from backend import CommandPort
+
+        port = CommandPort(".", None, None)
+        events = [{'at': f'2026-11-11T16:0{minute}:00+08:00', 'label': f'正常 {minute}',
+                   'detail': '已完成', 'level': 'ok'} for minute in range(5)]
+        events += [
+            # An old "running" snapshot and an old warning must not outrank
+            # newer facts just because of their level or stale liveness flag.
+            {'at': '2026-11-10T15:30:00+08:00', 'label': '采集读数', 'detail': '1/2',
+             'level': 'ok', 'status': 'running', 'progress': {'done': 1, 'total': 2}},
+            {'at': '2026-11-11T08:05:00+00:00', 'label': 'UTC', 'detail': '已完成', 'level': 'ok'},
+            {'at': '2026-11-10T15:30:01+08:00', 'label': '日线缺失', 'detail': '仍待处理', 'level': 'warn'},
+        ]
+        card = port._log_card([{'level': 'warn', 'events': events}], [])
+        self.assertEqual([item['label'] for item in card['events']],
+                         ['UTC', '正常 4', '正常 3', '正常 2', '正常 1'])
 
     def test_a_second_backtest_job_is_refused_while_one_is_running(self):
         import threading
@@ -581,3 +693,26 @@ class ProtocolTests(unittest.TestCase):
         self.assertEqual(message.kind, "problem")
         self.assertEqual(wire["presentation"]["role"], "problem")
         self.assertEqual(wire["extensions"]["lianghua:code"], "unknown_operation")
+
+    def test_close_continues_after_one_port_fails(self):
+        """A failing port must not strand the one holding the DuckDB lock."""
+        from backend import Modules, Protocol
+
+        closed = []
+
+        def make_port(name, fail=False):
+            class Port:
+                def close(self):
+                    closed.append(name)
+                    if fail:
+                        raise RuntimeError('stuck collection')
+            return Port()
+
+        modules = Modules(*(make_port(name, fail=(name == 'sources'))
+                            for name in ('backtests', 'research', 'sources', 'data', 'commands', 'radar')))
+        backend = Protocol(modules)
+        with self.assertRaisesRegex(RuntimeError, 'stuck collection'):
+            backend.close()
+        self.assertEqual(len(closed), 6, 'every port must get one close attempt')
+        self.assertEqual(len(set(closed)), 6, 'no port may be closed twice')
+        self.assertIn('data', closed)

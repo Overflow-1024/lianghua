@@ -362,13 +362,13 @@ class UiFrame(_Wire):
     state: UiState | None = None
 
 
-_MODELS = {model.__name__: model for model in (
+_ADAPTERS = {model.__name__: TypeAdapter(model) for model in (
     UiAction, UiRequest, UiState, UiMessage, UiProblem, UiOperation, UiFrame,
 )}
 
 
 def parse_wire(name: str, value: object):
-    return TypeAdapter(_MODELS[name]).validate_json(json.dumps(value, allow_nan=False))
+    return _ADAPTERS[name].validate_json(json.dumps(value, allow_nan=False))
 
 
 def exchange(action: UiAction, on_state=None) -> UiState:

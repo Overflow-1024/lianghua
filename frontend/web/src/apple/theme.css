@@ -295,23 +295,57 @@
   .apple .btn, .apple .side-item, .apple .index-card { transition: background .16s, border-color .16s, color .16s; }
 }
 
-/* System overview: one card per module, a lamp for state and a short event log. */
-.console-cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(300px,1fr));gap:14px;margin-bottom:16px;align-items:start}
+/* System overview: a 2×2 board, one card per module, one lamp and one event feed. */
+.console-cards{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px;margin-bottom:16px;align-items:stretch}
+.console-cards>.card{min-height:210px;display:flex;flex-direction:column}
+.console-cards .module-events{margin-top:auto}
+@media(max-width:760px){.console-cards{grid-template-columns:1fr}}
 .lamp{display:inline-block;width:9px;height:9px;border-radius:50%;background:#c7c7cc;box-shadow:0 0 0 3px rgba(199,199,204,.18)}
-.lamp.ok{background:#34c759;box-shadow:0 0 0 3px rgba(52,199,89,.18);animation:lamp-pulse 2.4s ease-in-out infinite}
+.lamp.ok{background:#34c759;box-shadow:0 0 0 3px rgba(52,199,89,.18)}
 .lamp.warn{background:#ff9f0a;box-shadow:0 0 0 3px rgba(255,159,10,.18)}
 .lamp.error{background:#ff3b30;box-shadow:0 0 0 3px rgba(255,59,48,.18)}
-@keyframes lamp-pulse{50%{box-shadow:0 0 0 6px rgba(52,199,89,.06)}}
+/* Motion means work in flight, not health: an idle card stays still. Only
+   transform and opacity animate here, so a breathing lamp costs no layout. */
+.lamp.active{animation:lamp-live 1.5s ease-in-out infinite}
+.lamp.queued{animation:lamp-live 2.8s ease-in-out infinite;opacity:.65}
+@keyframes lamp-live{50%{transform:scale(1.32);opacity:.6}}
+.stream-status{display:inline-flex;align-items:center;gap:7px}
+.stream-dot{width:7px;height:7px;border-radius:50%;background:#c7c7cc}
+.stream-dot.live{background:#34c759;animation:lamp-live 1.8s ease-in-out infinite}
 .module-summary{display:flex;align-items:center;gap:8px;font-size:13px;color:#1d1d1f;margin-bottom:10px}
-.module-facts{display:grid;gap:6px;margin-bottom:10px}
-.module-fact{display:flex;justify-content:space-between;gap:12px;font-size:12px}
-.module-fact .lb{color:#86868b}
+/* Facts are short name/value pairs, not table rows. A wrapping two-column
+   grid keeps them together and stops each label claiming a full line. */
+.module-facts{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:5px 16px;margin-bottom:10px}
+.module-fact{display:flex;align-items:baseline;gap:6px;font-size:11px;min-inline-size:0}
+.module-fact.wide{grid-column:1/-1}
+.module-fact .lb{color:#86868b;white-space:nowrap;flex:none}
+.module-fact .num{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-inline-size:0}
+/* Only a value that actually changed gets the one-shot tint. */
+.module-fact .num{animation:fact-change .3s ease-out}
+@keyframes fact-change{from{background:var(--accent-soft);box-shadow:0 0 0 4px var(--accent-soft)}to{background:transparent;box-shadow:none}}
+/* Progress belongs to work in flight, in its own block with one bar per task. */
+.module-tasks{border-top:1px solid #f0f0f2;padding-top:8px;margin-bottom:9px;display:grid;gap:7px}
+.task-head{display:flex;justify-content:space-between;gap:10px;font-size:11px;color:#6e6e73;margin-bottom:3px}
+.task-label,.task-count{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-inline-size:0}
+.task-count{font-variant-numeric:tabular-nums;flex:none;color:#1d1d1f}
+.task-track{height:5px;border-radius:999px;background:#ececf0;overflow:hidden}
+.task-track>span{display:block;height:100%;border-radius:999px;background:var(--accent);transition:width .45s ease}
+/* No total yet: show motion, not a dishonest 0% fill. */
+.task-track.indeterminate>span{width:100%;opacity:.55;background:linear-gradient(90deg,#eaf2fe,var(--accent),#eaf2fe);background-size:200% 100%;animation:task-sweep 1.8s linear infinite}
+@keyframes task-sweep{from{background-position:200% 0}to{background-position:-200% 0}}
+/* A log line is three fixed fields — when, level, what — not a card with a
+   gauge bolted underneath. The text column may shrink; timestamps don't. */
 .module-events{border-top:1px solid #f0f0f2;padding-top:8px;display:grid;gap:5px}
-.event-row{display:grid;grid-template-columns:78px 8px minmax(0,1fr) auto;gap:7px;align-items:center;font-size:11px;color:#6e6e73}
-.event-time{font-variant-numeric:tabular-nums}
+.event-row{display:grid;grid-template-columns:110px 8px minmax(0,1fr);gap:7px;align-items:center;font-size:11px;color:#6e6e73}
+.event-time{font-variant-numeric:tabular-nums;color:#86868b}
 .event-dot{width:6px;height:6px;border-radius:50%;background:#c7c7cc}
 .event-dot.ok{background:#34c759}.event-dot.warn{background:#ff9f0a}.event-dot.error{background:#ff3b30}
-.event-label{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.event-detail{color:#86868b}
-.console-control{margin-top:4px}
-@media (prefers-reduced-motion:reduce){.lamp.ok{animation:none}}
+.event-line{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-inline-size:0}
+.console-controls{margin-bottom:10px}
+/* Keep the facts, drop the movement: a static fill and a soft value tint still
+   say "changed" without asking the user to tolerate motion. */
+@media (prefers-reduced-motion:reduce){
+  .lamp.active,.lamp.queued,.stream-dot.live{animation:none}
+  .task-track.indeterminate>span{animation:none;opacity:.35}
+  .module-fact .num{animation:none;background:var(--accent-soft)}
+}

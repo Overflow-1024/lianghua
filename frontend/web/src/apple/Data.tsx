@@ -1,10 +1,12 @@
 import {useState} from 'react';
+import type {ReactNode} from 'react';
 import type {Source} from '@display/research/port';
 import {useOperation} from '../interaction/model';
 import {useConsole} from './console';
 import type {ConsoleModule} from './console';
-import {day, errorMessage, number, text} from '../shared/format';
-import {Card, DataTable, Notice, PageHead} from './ui';
+import {DEFAULT_LIST, go} from '../app/router';
+import {errorMessage, number, text} from '../shared/format';
+import {Card, Notice, PageHead} from './ui';
 import {firstError} from './summary';
 
 const MARKET = '沪深';
@@ -12,46 +14,103 @@ const MARKET = '沪深';
 function freshness(at: number | undefined): string {
   if (!at) return '等待状态推送';
   const seconds = Math.max(0, Math.round(Date.now() / 1000 - at));
-  return seconds < 5 ? '刚刚更新' : `${seconds} 秒前更新`;
+  // This clock measures the stream, not the data behind each card. Saying
+  // "just updated" every second hid a stalled read entirely, so name what it
+  // actually measures and call out a stream that has gone quiet.
+  if (seconds < 5) return '状态流正常';
+  if (seconds < 30) return `${seconds} 秒前收到状态`;
+  return `状态流已中断 ${seconds} 秒`;
+}
+
+// A log needs the time of day, not just the date: two events on the same day
+// must still read in order. Keep the ISO string intact for `<time datetime>`.
+function stamp(value: string | null): string {
+  if (!value) return '--:--:--';
+  const match = /T(\d{2}:\d{2}:\d{2})/.exec(value);
+  const date = value.slice(5, 10);
+  return match ? `${date} ${match[1]}` : value.slice(0, 19);
 }
 
 function factValue(value: string | number | null): string {
   if (value === null || value === undefined) return '—';
-  if (typeof value === 'number' && Number.isFinite(value)) {
-    // Epoch seconds are the only numeric facts the console sends.
-    return new Date(value * 1000).toLocaleString('zh-CN', {hour12: false});
-  }
+  // The console sends counts as numbers and instants as strings. Treating a
+  // number as an epoch here would turn "1202 attempts" into 1970.
+  if (typeof value === 'number' && Number.isFinite(value)) return number(value, 0);
   return text(value) ?? '—';
 }
 
-function Lamp({level}: {level: ConsoleModule['level']}) {
-  return <span className={`lamp ${level}`} aria-label={
+function Lamp({level, active, queued}: {
+  level: ConsoleModule['level']; active?: boolean; queued?: boolean;
+}) {
+  return <span className={`lamp ${level}${active ? ' active' : queued ? ' queued' : ''}`} aria-label={
     level === 'ok' ? '正常' : level === 'warn' ? '注意' : level === 'error' ? '异常' : '空闲'
   } />;
 }
 
-function ModuleCard({item, onRefresh, busy}: {
+const DRILLDOWN: Record<string, () => void> = {
+  collection: () => go({name: 'market'}),
+  research: () => go({name: 'strategies', list: DEFAULT_LIST}),
+  radar: () => go({name: 'radar'}),
+};
+
+function ModuleCard({item, onRefresh, busy, controls}: {
   item: ConsoleModule;
   onRefresh: () => void;
   busy: boolean;
+  controls?: ReactNode;
 }) {
+  const open = DRILLDOWN[item.key];
+  // Work in flight is a task reading, never a log entry. A healthy but idle
+  // card stays still; only a live task or the stream itself breathes.
+  const active = (item.tasks?.length ?? 0) > 0;
+  const queued = !active && item.facts.some(fact => fact.label === '排队等待'
+    && Number.parseInt(String(fact.value), 10) > 0);
   return <Card title={item.label}
-    extra={<button className="btn sm" type="button" disabled={busy}
-      aria-label={`刷新${item.label}`} onClick={onRefresh}>刷新</button>}
+    extra={<span className="inline">
+      {open && <button className="btn sm" type="button" aria-label={`进入${item.label}`}
+        onClick={open}>进入</button>}
+      <button className="btn sm" type="button" disabled={busy}
+        aria-label={`刷新${item.label}`} onClick={onRefresh}>刷新</button>
+    </span>}
     hint={item.detail}>
-    <div className="module-summary"><Lamp level={item.level} /> {item.summary}</div>
+    <div className="module-summary"><Lamp level={item.level} active={active} queued={queued} /> {item.summary}</div>
+    {controls}
     {item.facts.length > 0 && <div className="module-facts">
-      {item.facts.map(fact => <div key={fact.label} className="module-fact">
+      {item.facts.map(fact => <div key={fact.label}
+        className={`module-fact${fact.label === '阻塞原因' ? ' wide' : ''}`}>
         <span className="lb">{fact.label}</span>
-        <span className="num">{factValue(fact.value)}</span>
+        {/* A changed key remounts just this value, so the one-shot highlight
+            marks a new fact rather than repainting every fact every second. */}
+        <span key={`${fact.label}:${fact.value}`} className="num">{factValue(fact.value)}</span>
       </div>)}
     </div>}
-    {item.events.length > 0 && <div className="module-events">
+    {item.tasks && item.tasks.length > 0 && <div className="module-tasks">
+      {item.tasks.map(task => {
+        const measured = task.total > 0;
+        const pct = measured ? Math.min(100, Math.round(task.done / task.total * 100)) : 0;
+        return <div className="task-row" key={task.label}>
+          <div className="task-head">
+            <span className="task-label" title={task.label}>{task.label}</span>
+            <span className="task-count">{measured ? `${task.done}/${task.total}` : '进行中'}</span>
+          </div>
+          {/* One reading, one bar. total=0 is indeterminate: omit aria-valuenow
+              rather than claiming a false 0% for work we cannot measure. */}
+          <div className={`task-track${measured ? '' : ' indeterminate'}`}
+            role="progressbar" aria-label={`${task.label} 采集进度`}
+            aria-valuemin={0} aria-valuemax={measured ? task.total : undefined}
+            aria-valuenow={measured ? task.done : undefined}>
+            <span style={measured ? {width: `${pct}%`} : undefined} />
+          </div>
+        </div>;
+      })}
+    </div>}
+    {item.events.length > 0 && <div className="module-events" role="log" aria-label={`${item.label} 日志`}>
       {item.events.map((event, index) => <div className="event-row" key={`${event.at}-${index}`}>
-        <span className="event-time">{event.at ? day(event.at) : '—'}</span>
-        <span className={`event-dot ${event.level}`} />
-        <span className="event-label">{event.label}</span>
-        <span className="event-detail">{event.detail}</span>
+        <time className="event-time" dateTime={event.at ?? undefined}>{stamp(event.at)}</time>
+        <span className={`event-dot ${event.level}`} aria-hidden="true" />
+        {/* A log line reads left to right: when, how serious, what happened.
+            Full text stays in the DOM; CSS truncation is visual only. */}
+        <span className={`event-line ${event.level}`} title={event.detail}>{event.detail}</span>
       </div>)}
     </div>}
   </Card>;
@@ -61,11 +120,11 @@ export default function Data() {
   const [codes, setCodes] = useState('');
   const [selector, setSelector] = useState('沪深:status');
   const [command, setCommand] = useState<'status' | 'latest' | 'range' | 'check' | 'doctor'>('status');
+  const [diagnosticsOpen, setDiagnosticsOpen] = useState(false);
 
-  // One stream observes the whole system. The source registry is read on mount
-  // only: it changes rarely and is not part of the live control loop.
+  // Source details belong to the diagnostic controls.
   const consoleState = useConsole();
-  const sources = useOperation<unknown>('apple:data:sources', 'collection.sources');
+  const sources = useOperation<unknown>('apple:data:sources', 'collection.sources', {}, diagnosticsOpen);
   const refresh = useOperation<unknown>('apple:system:refresh', 'system.console', {}, true, false);
 
   // Commands remain discrete writes. Nothing here is auto-invoked.
@@ -96,8 +155,18 @@ export default function Data() {
   const selected = sourceList[0]?.id || '';
   const collection = state?.modules.find(item => item.key === 'collection');
   const facts = collection?.facts ?? [];
-  const enabled = factValue(facts.find(fact => fact.label === '状态')?.value ?? null) === '运行中';
-  const autoEnabled = collection?.summary.includes('已开启') ?? false;
+  const running = factValue(facts.find(fact => fact.label === '状态')?.value ?? null) === '运行中';
+  const autoEnabled = facts.find(fact => fact.label === '自动续采')?.value === '已开启';
+  // A switch belongs to the subsystem it changes, not to a second control panel.
+  const controlsFor = (item: ConsoleModule) => item.key === 'collection' ? <div className="inline console-controls">
+    <label className="check"><input type="checkbox" role="switch" aria-label="自动采集"
+      checked={autoEnabled} disabled={busy}
+      onChange={event => void setAuto.invoke({market: MARKET, enabled: event.target.checked})} />自动续采</label>
+    <button className="btn sm" type="button" disabled={busy || running}
+      onClick={() => void startJob.invoke({mode: 'auto'})}>启动采集</button>
+    {running && <button className="btn sm" type="button" disabled={busy}
+      onClick={() => void stopJob.invoke()}>停止</button>}
+  </div> : undefined;
 
   const diagnostics = [
     {label: '同步来源', run: () => sync.invoke({id: selected, input: {}}), disabled: !selected},
@@ -116,45 +185,26 @@ export default function Data() {
   return <>
     <PageHead eyebrow="System" title="系统总览"
       subtitle="各模块状态由后端持续推送；开关和命令只在明确操作后执行"
-      actions={<span className="faint" style={{fontSize: 12}}>
-        {state ? freshness(state.at) : consoleState.status === 'retrying' ? '重连中' : '连接中'}
+      actions={<span className="inline stream-status">
+        <span className={`stream-dot ${state ? 'live' : consoleState.status}`} aria-hidden="true" />
+        <span className="faint" style={{fontSize: 12}}
+          title="这里显示的是状态推送的时间，各模块数据时间见日志行">
+          {state ? freshness(state.at) : consoleState.status === 'retrying' ? '重连中' : '连接中'}
+        </span>
       </span>} />
+
+    {error && <Notice tone="error">{errorMessage(error)}</Notice>}
 
     <div className="console-cards">
       {state ? state.modules.map(item => <ModuleCard key={item.key} item={item}
-        busy={busy} onRefresh={() => void refresh.invoke({})} />) :
+        busy={busy} controls={controlsFor(item)}
+        onRefresh={() => void refresh.invoke({})} />) :
         <Card title="连接中"><div className="muted" style={{padding: '24px 0'}}>
           {consoleState.status === 'retrying' ? '状态连接中断，正在重连…' : '正在连接状态流…'}
         </div></Card>}
     </div>
 
-    <Card flush title="数据源" hint={`${sourceList.length} 个来源`}>
-      <DataTable columns={[
-        {label: '名称', render: item => text(item.name) ?? '来源名称未提供'},
-        {label: '频率', render: item => text(item.frequency) ?? '未提供'},
-        {label: '记录', align: 'right', render: item => number(item.records, 0)},
-      ]} rows={sourceList} empty={sources.status === 'pending' ? '读取来源中…' : '暂无登记的数据源'} />
-    </Card>
-
-    <Card title="采集控制" hint="collection.console · 实时" className="console-control">
-      {collection && <>
-        <div className="inline">
-          <label className="check"><input type="checkbox" role="switch" aria-label="自动采集"
-            checked={autoEnabled} disabled={busy}
-            onChange={event => void setAuto.invoke({market: MARKET, enabled: event.target.checked})} />自动续采</label>
-          <button className="btn sm" type="button" disabled={busy || enabled}
-            onClick={() => void startJob.invoke({mode: 'auto'})}>启动采集</button>
-          {enabled && <button className="btn sm" type="button" disabled={busy}
-            onClick={() => void stopJob.invoke()}>停止</button>}
-        </div>
-        {collection.detail && <div className="faint" style={{fontSize: 11, marginTop: 10}}>
-          {collection.summary}
-        </div>}
-      </>}
-      {error && <Notice tone="error">{errorMessage(error)}</Notice>}
-    </Card>
-
-    <details className="adv" style={{marginTop: 18}}>
+    <details className="adv" style={{marginTop: 18}} onToggle={event => setDiagnosticsOpen(event.currentTarget.open)}>
       <summary>诊断与采集命令（开发入口）</summary>
       <div className="adv-body">
         <div className="inline" style={{marginBottom: 14}}>

@@ -3,9 +3,9 @@ import json
 import tempfile
 import sys
 import unittest
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
-from threading import Event, Thread, current_thread
+from threading import Event, Semaphore, Thread, current_thread
 from unittest.mock import patch
 from zoneinfo import ZoneInfo
 
@@ -66,7 +66,7 @@ class AutomaticMarketTests(unittest.TestCase):
             run.assert_not_called()
             self.collect.tick(instant(11, 15, 30))
             self.collect.tick(instant(11, 16, 0))
-            run.assert_called_once_with({'market': 'TEST', 'command': 'latest', 'end': '2026-11-11'})
+            run.assert_called_once_with({'market': 'TEST', 'command': 'latest', 'data': ['daily'], 'end': '2026-11-11'})
         state = self.collect.handle('collection.automatic', {'market': 'TEST'})
         self.assertEqual(state['last_outcome'], 'succeeded')
         self.assertEqual(state['next_run_at'], instant(12, 15, 30))
@@ -90,21 +90,220 @@ class AutomaticMarketTests(unittest.TestCase):
 
     def test_system_view_is_a_small_overview_of_each_module(self):
         self.enable(instant(11, 15, 0))
-        view = self.collect.handle('system.console', {})
-        keys = [module['key'] for module in view['modules']]
-        self.assertEqual(keys, ['service', 'collection', 'sources'])
-        for module in view['modules']:
+        view = self.collect.console()
+        keys = [module['key'] for module in view]
+        self.assertEqual(keys, ['collection'])
+        for module in view:
             self.assertIn(module['level'], ('ok', 'warn', 'error', 'idle'))
             self.assertIsInstance(module['summary'], str)
             self.assertIsInstance(module['facts'], list)
             self.assertIsInstance(module['events'], list)
             self.assertTrue(module['detail'])
-        market = next(item for item in view['modules'] if item['key'] == 'collection')
+        market = view[0]
+        self.assertEqual(market['label'], '行情采集 · 数据源')
+        self.assertEqual(market['level'], 'error')
         self.assertTrue(market['summary'])
         self.assertTrue(market['facts'])
         # A one-second stream must not carry a full data-quality report.
         self.assertLess(len(json.dumps(view, ensure_ascii=False)), 2000)
         self.assertNotIn('年度覆盖', json.dumps(view, ensure_ascii=False))
+
+    def test_system_view_uses_enabled_markets_and_orders_runs_by_instant(self):
+        self.bus.update_registry(lambda registry: {**registry, 'markets': [
+            {**registry['markets'][0], 'scope': 'OTHER', 'name': '其他市场'},
+            *registry['markets'],
+            {**registry['markets'][0], 'scope': 'OBS', 'name': '观察',
+             'collect': {**registry['markets'][0]['collect'], 'auto_with': 'TEST', 'poll_seconds': 3600}},
+        ]})
+        now = instant(11, 15)
+        self.enable(now)
+        for scope, at, outcome in (
+            ('TEST', '2026-11-10T16:00:00+08:00', 'succeeded'),
+            ('OBS', '2026-11-10T09:00:00-05:00', 'partial'),
+        ):
+            key = 'market:' + scope
+            plan = self.collect._state('collection_schedules', key)
+            plan['targets']['daily'].update(last_run_at=at, last_outcome=outcome)
+            self.collect._state('collection_schedules', key, plan)
+
+        module = next(item for item in self.collect.console()
+                      if item['key'] == 'collection')
+        facts = {item['label']: item['value'] for item in module['facts']}
+        self.assertIn('自动续采已开启', module['summary'])
+        self.assertEqual(facts['自动续采'], '已开启')
+        self.assertEqual(facts['下次续采'], '2026-11-11 15:00:00')
+        self.assertEqual(facts['最近结果'], '部分完成')
+
+    def test_system_view_reads_bounded_job_rows_and_counts_older_active_jobs(self):
+        for day in range(1, 8):
+            self.collect._save({'job_id': str(day), 'source_id': f'source-{day}',
+                                'started_at': f'2026-11-0{day}T15:30:00',
+                                'status': 'running' if day == 1 else 'finished',
+                                'outcome': 'partial' if day == 7 else None,
+                                'progress': {'done': 1, 'total': 2, 'at': None} if day == 1 else None})
+        scan = self.bus.scan
+
+        def bounded_scan(query):
+            result = scan(query)
+            if 'collection_jobs' in (getattr(query, 'table', '') + getattr(query, 'sql', '')):
+                self.assertLessEqual(result.table.num_rows, 5)
+            return result
+
+        with patch.object(self.bus, 'scan', side_effect=bounded_scan):
+            modules = {item['key']: item for item in self.collect.console()}
+        # A running job is a current reading, not a log line. It leaves the log
+        # and appears once in tasks; finished facts fill the five log rows.
+        self.assertEqual([event['source_id'] for event in modules['collection']['events']],
+                         ['source-7', 'source-6', 'source-5', 'source-4', 'source-3'])
+        self.assertEqual(modules['collection']['events'][0]['level'], 'warn')
+        self.assertEqual([task['label'] for task in modules['collection']['tasks']], ['source-1'])
+        self.assertEqual(modules['collection']['tasks'][0]['total'], 2)
+        facts = {item['label']: item['value'] for item in modules['collection']['facts']}
+        self.assertEqual(facts['正在采集'], '1 个任务')
+
+    def test_console_reads_current_jobs_while_the_collector_lock_is_held(self):
+        self.collect._save({'job_id': 'active', 'source_id': 'daily', 'status': 'running',
+                            'started_at': '2026-11-11T15:30:00',
+                            'progress': {'done': 1, 'total': 2}})
+        result, finished = [], Event()
+
+        def read():
+            result.extend(self.collect.console())
+            finished.set()
+
+        with self.collect._lock:
+            worker = Thread(target=read)
+            worker.start()
+            while_locked = finished.wait(.75)
+        worker.join(3)
+        self.assertTrue(while_locked, 'status read waited on the collection lock')
+        self.assertEqual(result[0]['tasks'][0]['done'], 1)
+        self.assertEqual(result[0]['events'], [])
+
+    def test_console_keeps_daily_failure_visible_and_names_quote_result(self):
+        for source_id, name, data_type in (('quotes', 'ETF 实时报价', 'quotes'),
+                                           ('prices', '股票日线', 'daily')):
+            self.collect.sources.register({'id': source_id, 'name': name, 'provider': '新浪',
+                                           'data_type': data_type, 'method': 'fixture',
+                                           'frequency': 'daily', 'defaults': {}})
+        self.collect._save({'job_id': 'daily', 'source_id': 'prices', 'market': 'TEST',
+                            'started_at': '2026-11-10T15:30:00',
+                            'finished_at': '2026-11-10T16:00:00',
+                            'request': {'end': '2026-11-10'}, 'data_as_of': '2026-11-09',
+                            'status': 'finished', 'outcome': 'partial', 'records': 7,
+                            'failures': [{'error': 'upstream timeout'}]})
+        self.collect._save({'job_id': 'retry', 'source_id': 'prices', 'market': 'TEST',
+                            'started_at': '2026-11-11T15:30:00', 'status': 'running'})
+        for minute in range(6):
+            self.collect._save({'job_id': f'quote-{minute}', 'source_id': 'quotes',
+                                'started_at': f'2026-11-11T16:0{minute}:00',
+                                'finished_at': f'2026-11-11T16:0{minute}:30',
+                                'status': 'finished', 'outcome': 'succeeded', 'records': 927})
+
+        card = self.collect.console()[0]
+        events = card['events']
+        # retry is still running: it is a task reading, never a finished fact.
+        self.assertEqual({event.get('job_id') for event in events}, {'daily', 'quote-5'})
+        self.assertEqual([task['label'] for task in card['tasks']], ['prices'])
+        failure = next(event for event in events if event['job_id'] == 'daily')
+        self.assertEqual((failure['market'], failure['requested_end'], failure['data_as_of']),
+                         ('TEST', '2026-11-10', '2026-11-09'))
+        self.assertEqual(failure['failure_count'], 1)
+        self.assertIn('目标截至 2026-11-10', failure['detail'])
+        self.assertIn('本次记录截至 2026-11-09', failure['detail'])
+        quote = next(event for event in events if event['source_id'] == 'quotes')
+        self.assertEqual(quote['at'], '2026-11-11T16:05:30')
+        self.assertEqual(quote['label'], 'ETF 实时报价')
+        self.assertEqual(quote['detail'], '从新浪采集 ETF 实时报价成功，处理 927 条')
+
+        self.collect._save({'job_id': 'retry', 'source_id': 'prices', 'market': 'TEST',
+                            'started_at': '2026-11-11T15:30:00',
+                            'finished_at': '2026-11-11T17:01:00',
+                            'status': 'finished', 'outcome': 'succeeded', 'records': 0})
+        events = self.collect.console()[0]['events']
+        self.assertNotIn('daily', {event['job_id'] for event in events})
+        recovered = next(event for event in events if event['job_id'] == 'retry')
+        self.assertIn('本次处理 0 条', recovered['detail'])
+
+    def test_console_reports_the_processed_part_of_the_actual_work(self):
+        source = self.collect.sources.register({
+            'id': 'daily', 'name': '股票日线', 'method': 'fixture', 'frequency': 'daily',
+            'defaults': {}, 'params': {'key_fields': ['code']},
+        })
+        updates = []
+
+        def fetch(_, request):
+            # Progress is a current reading in tasks; the log line stays a fact
+            # about what happened and never carries a live counter.
+            card = self.collect.console()[0]
+            updates.append((card['tasks'][0]['done'] if card['tasks'] else None,
+                            card['events'][0]['detail'] if card['events'] else ''))
+            return {'records': [{'code': request['codes'][0]}], 'raw': [], 'scope': {}}
+
+        self.collect.methods.handlers['fixture'] = fetch
+        day = '2026-11-10'
+        job = self.collect._run(source, {'codes': ['A', 'B', 'C'], 'end': day}, size=1,
+                                missing={'B': [day], 'C': [day]}, market='TEST')
+        self.assertEqual([done for done, _ in updates], [0, 1])
+        self.assertTrue(all('1/2' not in detail for _, detail in updates),
+                        'a log line must not carry a live progress reading')
+        self.assertEqual(job['progress']['done'], 2)
+        self.assertEqual(job['request']['codes'], ['B', 'C'])
+
+    def test_source_permission_failure_stops_later_requests_and_keeps_the_batch(self):
+        source = self.collect.sources.register({
+            'id': 'daily', 'name': '股票日线', 'method': 'fixture', 'frequency': 'daily',
+            'defaults': {}, 'params': {'key_fields': ['code']},
+        })
+        calls = []
+
+        def fetch(_, request):
+            code, = request['codes']
+            calls.append(code)
+            if code == 'B':
+                raise ValueError('invalid response for this code')
+            if code == 'C':
+                try:
+                    raise PermissionError('execution capability 已过期')
+                except PermissionError as error:
+                    raise RuntimeError('provider request failed') from error
+            return {'records': [{'code': code}], 'raw': [], 'scope': {}}
+
+        self.collect.methods.handlers['fixture'] = fetch
+        job = self.collect._run(source, {'codes': ['A', 'B', 'C', 'D']})
+        self.assertEqual(calls, ['A', 'B', 'C'])
+        self.assertEqual((job['outcome'], job['records'], job.get('blocked_reason')),
+                         ('partial', 1, 'permission_denied'))
+        self.assertEqual((job['progress']['done'], job['progress']['total']), (3, 4))
+        self.assertEqual(list(self.collect.methods.record_rows(source)), [{'code': 'A'}])
+        card = self.collect.console()[0]
+        event = card['events'][0]
+        # A finished job is a log fact: why it stopped, not its live counter.
+        self.assertIn('访问权限', event['detail'])
+        self.assertNotIn('3/4', event['detail'])
+        self.assertEqual(card['tasks'], [])
+
+    def test_market_exposes_source_block_and_clears_it_after_retry(self):
+        self.enable(instant(11, 15))
+        now = instant(11, 15, 30)
+        blocked = {'outcome': 'partial', 'error': 'source denied access',
+                   'blocked_reason': 'permission_denied', 'coverage_pending': 2}
+        with patch.object(self.collect, 'run', side_effect=[blocked, {'outcome': 'succeeded'}]) as run:
+            self.collect.tick(now)
+            state = self.collect.handle('collection.automatic', {'market': 'TEST'})
+            target, = state['targets']
+            self.assertEqual(target.get('blocked_reason'), 'permission_denied')
+            self.assertEqual(target['coverage_pending'], 2)
+            with patch('collect.core.time.time', return_value=now):
+                facts = {item['label']: item['value'] for item in self.collect.console()[0]['facts']}
+            self.assertIn('访问权限', facts.get('阻塞原因', ''))
+            self.collect.tick(now + 299)
+            self.assertEqual(run.call_count, 1)
+            self.collect.tick(now + 300)
+            self.assertEqual(run.call_count, 2)
+        target, = self.collect.handle('collection.automatic', {'market': 'TEST'})['targets']
+        self.assertIsNone(target['blocked_reason'])
+        self.assertEqual(target['last_session'], '2026-11-11')
 
     def test_linked_observation_market_shares_switch_but_uses_its_own_cutoff(self):
         now = instant(11, 16)
@@ -124,8 +323,8 @@ class AutomaticMarketTests(unittest.TestCase):
             self.assertTrue(self.collect.handle('collection.automatic', {'market': 'OBS'})['enabled'])
             self.collect.tick(now)
             self.assertEqual([call.args[0] for call in run.call_args_list], [
-                {'market': 'OBS', 'command': 'latest', 'end': '2026-11-10'},
-                {'market': 'TEST', 'command': 'latest', 'end': '2026-11-11'},
+                {'market': 'OBS', 'command': 'latest', 'data': ['price'], 'end': '2026-11-10'},
+                {'market': 'TEST', 'command': 'latest', 'data': ['daily'], 'end': '2026-11-11'},
             ])
         with patch('collect.core.time.time', return_value=now):
             self.collect.handle('collection.set_automatic', {'market': 'TEST', 'enabled': False})
@@ -285,7 +484,7 @@ class AutomaticMarketTests(unittest.TestCase):
         })
         with patch.object(self.collect, 'run', return_value={'market': 'TEST', 'outcome': 'succeeded', 'jobs': [], 'failures': [], 'error': None}) as run:
             self.collect.tick(instant(17, 16, 5))
-            run.assert_called_once_with({'market': 'TEST', 'command': 'latest', 'end': '2026-11-17'})
+            run.assert_called_once_with({'market': 'TEST', 'command': 'latest', 'data': ['daily'], 'end': '2026-11-17'})
         self.assertIsNone(self.collect.handle('collection.automatic', {'market': 'TEST'})['schedule_error'])
 
     def test_failed_result_is_visible_and_retried(self):
@@ -410,9 +609,111 @@ class AutomaticMarketTests(unittest.TestCase):
                 market_release.set()
                 now = instant(12, 15, 30)
                 self.assertTrue(market_repeated.wait(3))
-                self.assertIs(market_calls[0], market_calls[1])
             finally:
                 market_release.set()
+                self.collect.close()
+
+    def test_slow_source_does_not_block_another_target_or_its_next_session(self):
+        market = self.collect._market_config('TEST')
+        market['collect'] = {'default': ['slow', 'prices'], 'data': {
+            'slow': {'source': 'slow', 'codes': ['S']},
+            'prices': {'source': 'prices', 'codes': ['P']},
+        }}
+        self.bus.update_registry(lambda registry: {**registry, 'markets': [market]})
+        now = instant(11, 15, 30)
+        self.enable(now - 60)
+        slow, release, first, second = Event(), Event(), Event(), Event()
+
+        def run(request):
+            if request.get('data') == ['prices']:
+                (first if request['end'] == '2026-11-11' else second).set()
+            else:
+                slow.set()
+                release.wait(10)
+            return {'outcome': 'succeeded', 'jobs': []}
+
+        with patch('collect.core.time.time', side_effect=lambda: now), \
+             patch.object(self.collect, 'run', side_effect=run):
+            self.collect.start()
+            try:
+                self.assertTrue(slow.wait(4))
+                self.assertTrue(first.wait(3), 'a slow target blocked prices in the same market')
+                now = instant(12, 15, 30)
+                self.assertTrue(second.wait(4), 'a slow target blocked the next price session')
+            finally:
+                release.set()
+                self.collect.close()
+
+    def test_start_reuses_catalogue_for_a_session_already_completed_by_the_old_plan(self):
+        sources = self.collect.sources
+        sources.register({'id': 'directory', 'name': 'Directory', 'method': 'fixture',
+                          'frequency': 'snapshot', 'defaults': {},
+                          'params': {'key_fields': ['code']}})
+        sources.register({'id': 'prices', 'name': 'Prices', 'method': 'fixture',
+                          'data_type': 'daily', 'frequency': 'daily', 'defaults': {},
+                          'dataset_id': 'test', 'fields': ['close']})
+        self.bus.put_rows('prices_bars', [
+            {'code': 'sh.600000', 'date': '2026-11-09', 'close': 10.0},
+        ], keys=('code', 'date'), storage='parquet')
+        self.bus.bind('prices', 'bars', 'lake:prices_bars')
+        self.bus.save_manifest('test', {'schema': 3, 'calendar': 'calendar:test',
+                                        'inputs': {'bars': 'lake:prices_bars'}, 'fields': {},
+                                        'scope': {'symbols': ['sh.600000'], 'universe': 'TEST'}})
+        market = self.collect._market_config('TEST')
+        market['collect'] = {
+            'default': ['prices'], 'data': {'prices': {'source': 'prices'}},
+            'securities': {'source': 'directory', 'code': 'code'},
+        }
+        self.bus.update_registry(lambda registry: {**registry, 'markets': [market]})
+        calls = []
+
+        def fetch(source, request):
+            calls.append(source['id'])
+            rows = [{'code': 'sh.600000'}] if source['id'] == 'directory' else [
+                {'code': request['codes'][0], 'date': request['end'], 'close': 10.0}]
+            return {'records': rows, 'raw': [], 'scope': {}}
+
+        self.collect.methods.handlers['fixture'] = fetch
+        self.assertEqual(self.collect.run({'source_id': 'directory'})['outcome'], 'succeeded')
+        now = instant(11, 9)
+        self.collect._state('collection_schedules', 'market:TEST', {
+            'kind': 'market', 'market': 'TEST', 'enabled': True,
+            'last_session': '2026-11-10', 'delay_seconds': 1800,
+        })
+        with patch('collect.core.time.time', return_value=now), patch.object(self.collect, '_loop'):
+            self.collect.start()
+        self.collect.tick(now)
+        self.assertEqual(calls, ['directory', 'prices'])
+        status = self.collect.handle('collection.automatic', {'market': 'TEST'})
+        targets = {target['target']: target for target in status['targets']}
+        self.assertEqual(targets['prices']['last_session'], '2026-11-10', status)
+        self.assertEqual(targets['prices']['coverage_pending'], 0)
+
+    def test_a_due_source_poll_cannot_block_market_dispatch(self):
+        now = instant(11, 15, 29)
+        self.enable(now)
+        self.collect.sources.register({'id': 'first_quotes', 'name': 'Quotes', 'method': 'fixture',
+                                       'frequency': 'snapshot', 'defaults': {}})
+        with patch('collect.core.time.time', return_value=now):
+            self.collect.schedule('first_quotes', {'enabled': True, 'interval_seconds': 60})
+        now += 60
+        quotes, market, release = Event(), Event(), Event()
+
+        def run(request):
+            if 'source_id' in request:
+                quotes.set()
+                release.wait(8)
+            else:
+                market.set()
+            return {'outcome': 'succeeded', 'jobs': [], 'job_id': 'fixture'}
+
+        with patch('collect.core.time.time', return_value=now), patch.object(self.collect, 'run', side_effect=run):
+            self.collect.start()
+            try:
+                self.assertTrue(quotes.wait(3))
+                self.assertTrue(market.wait(3), 'the source poll blocked market dispatch')
+            finally:
+                release.set()
                 self.collect.close()
 
     def test_source_schedule_changes_survive_in_flight_job_completion(self):
@@ -532,7 +833,8 @@ class AutomaticMarketTests(unittest.TestCase):
                'failures': [], 'empty_codes': []}
         self.collect._save(job)
         plan = self.collect._state('collection_schedules', 'market:TEST')
-        plan.update(last_session='2026-11-16', last_job_id='market-job', last_outcome='succeeded')
+        plan['targets']['daily'].update(last_session='2026-11-16', last_job_id='market-job',
+                                        last_run_at='2026-11-16T15:30:00+08:00', last_outcome='succeeded')
         self.collect._state('collection_schedules', 'market:TEST', plan)
         with patch.dict(sys.modules, {'baostock': Provider()}), \
              patch.object(BaostockDaily, '_call', lambda _self, fn, *args, **kwargs: fn(*args, **kwargs)):
@@ -554,7 +856,7 @@ class AutomaticMarketTests(unittest.TestCase):
         with patch.object(self.collect, 'run', return_value={'market': 'TEST', 'outcome': 'succeeded',
                           'jobs': [], 'failures': [], 'error': None}) as run:
             self.collect.tick(instant(11, 9))
-            run.assert_called_once_with({'market': 'TEST', 'command': 'latest', 'end': '2026-11-10'})
+            run.assert_called_once_with({'market': 'TEST', 'command': 'latest', 'data': ['daily'], 'end': '2026-11-10'})
             self.collect.tick(instant(11, 9, 5))
             run.assert_called_once()
 
@@ -569,7 +871,7 @@ class AutomaticMarketTests(unittest.TestCase):
             thread.start()
             thread.join(3)
             self.assertFalse(thread.is_alive())
-        plan = self.collect._state('collection_schedules', 'market:TEST')
+        plan = self.collect._state('collection_schedules', 'market:TEST')['targets']['daily']
         self.assertIsNotNone(plan['last_job_id'])
         with patch.object(Collect, '_lease_dead', return_value=True):
             restored = Collect(Sources(self.bus), Methods(self.bus))
@@ -630,7 +932,7 @@ class AutomaticMarketTests(unittest.TestCase):
             self.collect.tick(now)
         self.assertEqual(calls[0], {'source_id': 'calendar_source',
                                     'start': '2026-11-17', 'end': '2026-12-18'})
-        self.assertEqual(calls[1], {'market': 'TEST', 'command': 'latest', 'end': '2026-11-16'})
+        self.assertEqual(calls[1], {'market': 'TEST', 'command': 'latest', 'data': ['daily'], 'end': '2026-11-16'})
         state = self.collect.handle('collection.automatic', {'market': 'TEST'})
         self.assertEqual(state['last_outcome'], 'succeeded')
         self.assertNotIn('2026-11-18', self.bus.calendar('test')['sessions'])
@@ -671,7 +973,7 @@ class AutomaticMarketTests(unittest.TestCase):
             self.collect.tick(now)
         self.assertEqual(calls[0], {'source_id': 'calendar_source',
                                     'start': '2026-11-11', 'end': '2026-11-15'})
-        self.assertEqual(calls[1], {'market': 'TEST', 'command': 'latest', 'end': '2026-11-10'})
+        self.assertEqual(calls[1], {'market': 'TEST', 'command': 'latest', 'data': ['daily'], 'end': '2026-11-10'})
         self.assertIsNone(self.collect.handle('collection.automatic', {'market': 'TEST'})['schedule_error'])
 
     def test_catchup_fills_calendar_gap_before_later_covered_session(self):
@@ -695,9 +997,10 @@ class AutomaticMarketTests(unittest.TestCase):
             self.collect.tick(now)
         self.assertEqual(calls, [
             {'source_id': 'calendar_source', 'start': '2026-11-11', 'end': '2026-11-15'},
-            {'market': 'TEST', 'command': 'latest', 'end': '2026-11-17'},
+            {'market': 'TEST', 'command': 'latest', 'data': ['daily'], 'end': '2026-11-17'},
         ])
-        self.assertEqual(self.collect._state('collection_schedules', 'market:TEST')['last_session'], '2026-11-17')
+        plan = self.collect._state('collection_schedules', 'market:TEST')['targets']['daily']
+        self.assertEqual(plan['last_session'], '2026-11-17')
 
     def test_calendar_source_must_match_the_market_calendar(self):
         self.calendar_source(dataset='other')
@@ -707,6 +1010,99 @@ class AutomaticMarketTests(unittest.TestCase):
             self.collect.tick(now)
         fetch.assert_not_called()
         self.assertIn('calendar', self.collect.handle('collection.automatic', {'market': 'TEST'})['schedule_error'].lower())
+
+
+    def test_launch_bounds_parallel_market_jobs_and_shows_the_queue(self):
+        self.collect._slots = Semaphore(1)
+        self.collect.slot_limit = 1
+        entered, release, second = Event(), Event(), Event()
+
+        def run(task, _now):
+            if task['target'] == 'first':
+                entered.set()
+                release.wait(3)
+            else:
+                second.set()
+
+        try:
+            self.collect._launch(run, {'market': 'TEST', 'target': 'first', 'source_id': 'a'}, 0)
+            self.assertTrue(entered.wait(2))
+            self.collect._launch(run, {'market': 'TEST', 'target': 'second', 'source_id': 'b'}, 0)
+            self.assertFalse(second.wait(.3), 'queued target ran without a slot')
+            facts = {item['label']: item['value'] for item in self.collect.console()[0]['facts']}
+            self.assertEqual(facts.get('排队等待'), '1 个任务')
+            # Queueing does not create a job: the console must not call it active.
+            self.assertEqual(facts['正在采集'], '0 个任务')
+            # A queued worker is not a source holder: it must not block a target
+            # with a bogus "still running" reason after its last job finished.
+            _, busy = self.collect._work()
+            self.assertNotIn('b', busy)
+        finally:
+            release.set()
+        self.assertTrue(second.wait(2))
+        for worker in self.collect._workers.values():
+            worker.join(2)
+        self.assertFalse(any(worker.is_alive() for worker in self.collect._workers.values()))
+
+    def test_close_interrupts_workers_waiting_for_a_slot(self):
+        self.collect._slots = Semaphore(1)
+        self.collect.slot_limit = 1
+        entered, started_after_close = Event(), Event()
+
+        def run(task, _now):
+            if task['target'] == 'first':
+                entered.set()
+                # Wait on the same signal close() sets, so the ordering is
+                # deterministic and no queued worker can win a freed slot.
+                self.collect._stop.wait(3)
+            else:
+                started_after_close.set()
+
+        self.collect._launch(run, {'market': 'TEST', 'target': 'first', 'source_id': 'a'}, 0)
+        self.assertTrue(entered.wait(2))
+        self.collect._launch(run, {'market': 'TEST', 'target': 'second', 'source_id': 'b'}, 0)
+        self.collect.close()
+        self.assertFalse(started_after_close.is_set())
+        self.assertFalse(self.collect._workers['b'].is_alive())
+
+    def test_console_reads_the_live_counter_into_tasks_not_into_the_log(self):
+        self.collect._save({'job_id': 'active', 'source_id': 'daily', 'status': 'running',
+                            'started_at': '2026-11-11T15:30:00',
+                            'progress': {'done': 1, 'total': 100}})
+        self.collect._jobs['active']['progress']['done'] = 37
+        card = self.collect.console()[0]
+        self.assertEqual(card['tasks'][0]['done'], 37)
+        self.assertEqual(card['tasks'][0]['total'], 100)
+        # A running snapshot must never be presented as a completed log fact.
+        self.assertEqual(card['events'], [])
+        # Reading the live counter must not mutate the saved snapshot.
+        self.assertEqual(self.collect._console_active['active']['progress']['done'], 1)
+
+    def test_console_reports_a_stalled_checkpoint_without_touching_the_log(self):
+        stale = (datetime.now() - timedelta(minutes=5)).isoformat()
+        self.collect._save({'job_id': 'stalled', 'source_id': 'daily', 'status': 'running',
+                            'started_at': stale,
+                            'progress': {'done': 12, 'total': 100, 'at': stale}})
+        card = self.collect.console()[0]
+        facts = {item['label']: item['value'] for item in card['facts']}
+        self.assertIn('进度停滞', facts)
+        self.assertIn('daily', facts['进度停滞'])
+        self.assertIn('5 分钟', facts['进度停滞'])
+        self.assertEqual(card['level'], 'warn')
+        # Stall is a current reading, not an event: the log stays append-only.
+        self.assertEqual(card['events'], [])
+        self.assertEqual(len(card['tasks']), 1)
+
+    def test_console_ignores_stall_for_indeterminate_and_fresh_tasks(self):
+        fresh = datetime.now().isoformat()
+        self.collect._save({'job_id': 'fresh', 'source_id': 'a', 'status': 'running',
+                            'started_at': fresh,
+                            'progress': {'done': 0, 'total': 100, 'at': fresh}})
+        self.collect._save({'job_id': 'unknown', 'source_id': 'b', 'status': 'running',
+                            'started_at': fresh,
+                            'progress': {'done': 0, 'total': 0, 'at': fresh}})
+        facts = {item['label']: item['value'] for item in self.collect.console()[0]['facts']}
+        self.assertNotIn('进度停滞', facts)
 
 
 if __name__ == '__main__':

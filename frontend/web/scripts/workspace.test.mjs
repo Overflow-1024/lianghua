@@ -53,20 +53,48 @@ test('the data page observes one stream and writes only after user events', asyn
  // Injecting it here is the same seam a server render uses; it must never turn
  // into a protocol request from the page itself.
  const snapshot={status:'live',value:{at:1,modules:[
-  {key:'service',label:'服务',level:'ok',summary:'协议服务在线',facts:[],events:[],detail:'service.info'},
-  {key:'collection',label:'行情采集',level:'ok',summary:'自动续采未开启',facts:[
-   {label:'状态',value:'空闲'},{label:'调度线程',value:'正常'}],
-   events:[{at:'2026-11-25T15:30:00',label:'沪深',detail:'succeeded',level:'ok'}],detail:'collection.automatic'},
-  {key:'sources',label:'数据源',level:'ok',summary:'1 个已登记来源',facts:[],events:[],detail:'collection.sources'},
+  {key:'service',label:'系统日志',level:'ok',summary:'各模块运行正常',facts:[
+   {label:'运行时间',value:'2 分'}],
+   events:[{at:'2026-11-27T15:30:41',label:'沪深 · 日线采集',
+    detail:'从新浪采集 新浪不复权日线（daily_sina）成功，处理 5204 条',level:'ok'},
+   {at:'2026-11-28T09:12:07',label:'场内ETF · 日线采集',
+    detail:'从新浪采集 ETF 不复权日线完成，处理 1476 条',level:'ok'}],detail:'service.info'},
+  {key:'collection',label:'行情采集 · 数据源',level:'ok',summary:'自动续采未开启 · 1 个数据源',facts:[
+   {label:'自动续采',value:'未开启'},{label:'状态',value:'运行中'},{label:'排队等待',value:'2 个任务'}],
+   tasks:[{label:'新浪不复权日线',done:37,total:5204,at:null}],
+   events:[{at:'2026-11-28T09:12:07',label:'沪深',detail:'采集完成，处理 1476 条',level:'ok'}],detail:'collection.automatic'},
+  {key:'research',label:'策略研究 · 回测',level:'ok',summary:'125 个策略 · 最近回测已完成',facts:[
+   {label:'回测尝试',value:1202}],events:[],detail:'research.runs'},
+  {key:'radar',label:'雷达',level:'idle',summary:'尚未扫描',facts:[],events:[],detail:'radar.scan'},
  ]}};
  const f=fixture({'collection.set_automatic':{enabled:true},'collection.start':{status:'running'}},snapshot);
  try{
   go({name:'data'});
   let tree=f.render();
-  assert.match(tree.html,/协议服务在线/);
+  assert.match(tree.html,/系统日志/);
   assert.match(tree.html,/自动续采未开启/);
-  assert.match(tree.html,/沪深/);
-  assert.match(tree.html,/刷新行情采集/);
+  assert.match(tree.html,/策略研究 · 回测/);
+  assert.match(tree.html,/1,202/);
+  assert.ok(!tree.html.includes('1970'),'counts must not be formatted as epochs');
+  assert.match(tree.html,/雷达/);
+  assert.match(tree.html,/刷新行情采集 · 数据源/);
+  // A log line stays whole in the DOM and exposes a hover path; truncation is
+  // CSS-only so screen readers, find-in-page and copy still see everything.
+  const long='从新浪采集 新浪不复权日线（daily_sina）成功，处理 5204 条';
+  assert.ok(tree.html.includes(long),'full log text must remain in the DOM');
+  assert.ok(tree.html.includes(`title="${long}"`),'truncated lines keep a title with the full text');
+  // A log is ordered by time of day, not by date only: same-day lines read in order.
+  assert.ok(tree.html.includes('11-27 15:30:41'),'log needs the time of day');
+  assert.ok(tree.html.includes('11-28 09:12:07'),'log keeps ISO instants readable');
+  // A reading lives in its own progress block with an ARIA value, never as a
+  // bar glued under each log entry.
+  assert.ok(tree.html.includes('class="module-tasks"'),'progress belongs to a dedicated task block');
+  assert.ok(tree.nodes.some(node=>node.props.role==='progressbar'&&node.props['aria-valuenow']===37),
+   'the current task exposes its live value to assistive tech');
+  assert.ok(!tree.html.includes('event-bar'),'log lines must not carry progress bars');
+  assert.ok(tree.html.includes('lamp ok active'),'an in-flight task animates its lamp');
+  assert.ok(tree.html.includes('stream-dot live'),'the observation stream shows its own liveness');
+  assert.ok(find(tree,'进入策略研究 · 回测'),'each live card can drill into its module');
   assert.equal(find(tree,'自动采集').disabled,false);
   assert.equal(f.calls.length,0);
   assert.ok(!f.calls.some(call=>['collection.automatic','collection.current'].includes(call.operation)));
@@ -88,6 +116,13 @@ test('console observation is one SSE stream, not a set of polled reads',async()=
  assert.ok(source.includes("addEventListener('console'"),'the stream must decode console events');
  assert.ok(!source.includes('fetch('),'the console must not poll through fetch');
  assert.ok(!source.includes('collection.automatic'),'diagnostic payloads must stay off the console');
+ const css=await readFile(new URL('../src/apple/theme.css',import.meta.url),'utf8');
+ assert.match(css,/grid-template-columns:repeat\(2,minmax\(0,1fr\)\)/,'the board must lay out as two columns');
+ assert.match(css,/prefers-reduced-motion:reduce/,'motion must have a static fallback');
+ assert.match(css,/\.task-track\.indeterminate/,'an unmeasured task needs an indeterminate bar');
+ assert.ok(!css.includes('event-bar'),'log lines must not carry progress styling');
+ assert.match(css,/transform:scale\(1\.32\)/,'the lamp must animate on the compositor');
+ assert.match(css,/\.lamp\.queued\{animation:lamp-live 2\.8s/,'queued work needs its own slower cadence');
 });
 
 test('the run page sends one trimmed server configuration path after submission', async()=>{

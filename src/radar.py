@@ -1,5 +1,5 @@
 """Independent monitoring of standard timestamped observations."""
-from collections import defaultdict
+from collections import Counter, defaultdict
 from datetime import datetime, time, timezone
 from math import isfinite
 from statistics import median
@@ -64,6 +64,7 @@ class Radar:
 
     def __init__(self, data):
         self.data = data
+        self._last_scan = None
 
     def _reference(self, source_id):
         sources = {source['id']: source for source in self.data.registry()['sources']}
@@ -122,6 +123,37 @@ class Radar:
         if not isinstance(query, str):
             raise ValueError('radar query must be text')
         query = query.strip().casefold()
+        if query:
+            return self._scan(query)
+        try:
+            result = self._scan(query)
+        except Exception as error:
+            self._last_scan = (datetime.now(timezone.utc).isoformat(), None, None, str(error)[:200])
+            raise
+        counts = Counter(item['status'] for item in result['items'])
+        self._last_scan = (datetime.now(timezone.utc).isoformat(), result['as_of'], counts, None)
+        return result
+
+    def console(self):
+        scan = self._last_scan
+        level, summary, facts, events = 'idle', '尚未扫描', [], []
+        if scan is not None:
+            checked_at, as_of, counts, error = scan
+            facts.append({'label': '扫描时间', 'value': checked_at})
+            if error is not None:
+                level, summary = 'error', '最近扫描失败'
+            else:
+                total = sum(counts.values())
+                ready = counts['normal'] + counts['surge']
+                level, summary = ('ok', '最近扫描已完成') if ready and ready == total else ('warn', '最近扫描数据待检查')
+                facts.extend([{'label': '数据截至', 'value': as_of},
+                              {'label': '证券数', 'value': total},
+                              {'label': '数据待检查', 'value': total - ready}])
+            events.append({'at': checked_at, 'label': '扫描', 'detail': error or summary, 'level': level})
+        return [{'key': 'radar', 'label': '雷达', 'level': level, 'summary': summary,
+                 'facts': facts, 'events': events, 'detail': 'radar.scan'}]
+
+    def _scan(self, query):
         now = datetime.now(timezone.utc)
         items = []
         with self.data.transaction(readonly=True):

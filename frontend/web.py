@@ -58,7 +58,6 @@ TITLE = "协议请求未完成"
 # carries its own timestamp, so "updated N seconds ago" stays honest without a
 # second clock in the browser.
 CONSOLE_TICK = 1.0
-CONSOLE_MARKET = "沪深"
 CONSOLE_OPERATION = "system.console"
 CONSOLE_SCHEMA = f"urn:lianghua:ui:input:{CONSOLE_OPERATION}:v1"
 
@@ -219,20 +218,19 @@ def create_app(backend: ui.BackendPort) -> FastAPI:
 
 
 async def console_events(read_state, tick: float = CONSOLE_TICK) -> AsyncIterable[bytes]:
-    """Push one compact snapshot per tick as an SSE frame.
-
-    An earlier version deduplicated by hashing the whole document. That could
-    never fire: the snapshot carries ``at = time.time()``, so every hash was
-    different and the filter only added dead code. A fixed, small stream is
-    simpler and keeps the freshness label accurate.
-    """
+    """Send the current snapshot first, then forward newly published states."""
+    sent_at = None
     while True:
         try:
             state = await read_state()
-            yield format_sse_event(
-                data_str=json.dumps(state, ensure_ascii=False, separators=(',', ':')),
-                event="console", id=str(int(state['at'] * 1000)),
-            )
+            if state['at'] != sent_at:
+                sent_at = state['at']
+                yield format_sse_event(
+                    data_str=json.dumps(state, ensure_ascii=False, separators=(',', ':')),
+                    event="console", id=str(int(sent_at * 1000)),
+                )
+            else:
+                yield format_sse_event(comment="keep-alive")
         except asyncio.CancelledError:
             raise
         except Exception as error:
@@ -246,25 +244,10 @@ async def console_events(read_state, tick: float = CONSOLE_TICK) -> AsyncIterabl
 async def _system_state(backend: ui.BackendPort) -> dict:
     """Read the whole console through the same protocol path as any command."""
     request = ui.UiRequest(uuid4().hex, CONSOLE_OPERATION, CONSOLE_SCHEMA, {})
-    for item in await _run(backend, request):
+    for item in await backend.send(request):
         if item.kind == "resource":
             return item.data
     raise ValueError("system state did not return a resource")
-
-
-async def _console_state(backend: ui.BackendPort) -> dict:
-    """Read one compact console snapshot through the ordinary protocol path.
-
-    The stream does not reach around the backend into the store: the same
-    registry, schema check and port dispatch apply, only the operation is one
-    that returns six facts instead of the entire job history.
-    """
-    request = ui.UiRequest(uuid4().hex, CONSOLE_OPERATION, CONSOLE_SCHEMA,
-                           {"market": CONSOLE_MARKET})
-    for item in await _run(backend, request):
-        if item.kind == "resource":
-            return item.data
-    raise ValueError("console state did not return a resource")
 
 
 async def _run(backend: ui.BackendPort, message):

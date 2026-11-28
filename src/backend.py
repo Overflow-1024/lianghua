@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import threading
+import time
 from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
 from datetime import date, datetime
@@ -122,7 +123,7 @@ _OPERATIONS: tuple[OperationSpec, ...] = (
     OperationSpec("collection.stop", "write", "stop-fetch", "stop-fetch", "operation", "sources"),
     OperationSpec("collection.automatic", "read", "continuous-fetch", "continuous-fetch", "resource", "sources"),
     OperationSpec("collection.console", "read", "console-state", "console-state", "resource", "sources"),
-    OperationSpec("system.console", "read", "system-state", "system-state", "resource", "sources"),
+    OperationSpec("system.console", "read", "system-state", "system-state", "resource", "commands"),
     OperationSpec("collection.set_automatic", "write", "set-continuous-fetch", "continuous-fetch", "operation", "sources"),
     OperationSpec("collection.merge", "write", "start-merge", "merge-job", "operation", "sources"),
     OperationSpec("collection.merge_job", "read", "merge-job", "merge-job", "resource", "sources"),
@@ -823,6 +824,18 @@ class Research:
         return {"items": items[offset:offset + limit],
                 "total": len(items), "offset": offset, "limit": limit}
 
+    def console(self):
+        """Cheap attempt counts for the live card.
+
+        The full attempt index reads every manifest in the legacy directory.
+        That belongs to ``research.runs``; a one-second stream only needs the
+        counts, so it asks the lake for a count and the directory for entries.
+        """
+        lake = self.data.scan(SQLQuery('SELECT count(*) AS n FROM runs')).table.to_pylist()[0]['n']
+        folder = self._legacy()
+        archived = sum(1 for item in folder.iterdir() if item.is_dir()) if folder else 0
+        return {'lake': lake, 'archived': archived, 'total': lake + archived}
+
     def detail(self, identity, offset=0, limit=50):
         if type(offset) is not int or type(limit) is not int or offset < 0 or limit < 0:
             raise ValueError('offset and limit must be non-negative integers')
@@ -980,9 +993,14 @@ def build_backend(root: Path) -> Protocol:
         data, settlement_type, benchmarks,
         datasets=datasets, research=Research(data),
     )
-    commands = CommandPort(project, backtests, data)
     from radar import Radar
-    return Protocol(Modules(backtests, backtests, CollectionPort(sources_port), Views(data, sources), commands, Radar(data)))
+    radar = Radar(data)
+    commands = CommandPort(project, backtests, data, console=(
+        ("collection", "行情采集 · 数据源", "collection.automatic", sources_port.console),
+        ("research", "策略研究 · 回测", "research.runs", backtests.console),
+        ("radar", "雷达", "radar.scan", radar.console),
+    ))
+    return Protocol(Modules(backtests, backtests, CollectionPort(sources_port), Views(data, sources), commands, radar))
 
 
 class KernelBacktestPort:
@@ -1000,6 +1018,7 @@ class KernelBacktestPort:
         self._jobs: dict[str, dict] = {}
         self._jobs_lock = threading.Lock()
         self._latest_job: str | None = None
+        self._strategy_count: int | None = None
 
     def handle(self, operation: str, data: JsonValue) -> PortResult | JsonValue:
         if operation == "predict.run":
@@ -1063,9 +1082,11 @@ class KernelBacktestPort:
         if operation != "backtest.run":
             raise BacktestError("unsupported_operation", operation)
         request = parse_backtest_request(data)
+        search = _search(data, request)
+        job = self._new_job(request, search)
         return PortResult(
             "resource", "lianghua:backtest-result",
-            "urn:lianghua:ui:output:backtest.run:v1", self._value(request, _search(data, request)),
+            "urn:lianghua:ui:output:backtest.run:v1", self._work(job, request, search),
         )
 
     def _value(self, request: BacktestRequest, search: SearchSpec | None,
@@ -1111,33 +1132,85 @@ class KernelBacktestPort:
     # One job at a time: the kernel holds a single slot, and a second submit
     # would otherwise queue behind a lock it cannot see.
 
-    def _submit(self, request: BacktestRequest, search: SearchSpec | None) -> PortResult:
-        job = {"job_id": uuid4().hex, "status": "running", "phase": "search" if search else "run",
+    def _new_job(self, request: BacktestRequest, search: SearchSpec | None) -> dict:
+        job = {"job_id": uuid4().hex, "run_id": request.run_id,
+               "status": "running", "phase": "search" if search else "run",
                "trials_done": 0, "trials_total": search.max_trials if search else 0,
                "started_at": datetime.now().isoformat(), "finished_at": None,
                "error": None, "code": None, "value": None}
         with self._jobs_lock:
-            if any(item["status"] == "running" for item in self._jobs.values()):
+            if self._jobs.get(self._latest_job, {}).get("status") == "running":
                 raise BacktestError("busy", "a backtest is already running")
             self._jobs[job["job_id"]] = job
             self._latest_job = job["job_id"]
-            view = _job_view(job)
-        thread = threading.Thread(target=self._work, args=(job, request, search), daemon=True)
-        thread.start()
+        return job
+
+    def _submit(self, request: BacktestRequest, search: SearchSpec | None) -> PortResult:
+        job = self._new_job(request, search)
+        view = _job_view(job)
+        thread = threading.Thread(target=self._work, args=(job, request, search),
+                                  kwargs={"background": True}, daemon=True)
+        try:
+            thread.start()
+        except RuntimeError as error:
+            self._fail_job(job, error)
+            raise
         return PortResult("operation", "lianghua:backtest-job",
                           "urn:lianghua:ui:output:backtest.submit:v1", view)
 
-    def _work(self, job: dict, request: BacktestRequest, search: SearchSpec | None) -> None:
+    def _fail_job(self, job: dict, error: BaseException) -> None:
+        with self._jobs_lock:
+            job.update(status="failed", error=f"{type(error).__name__}: {error}",
+                       code=getattr(error, "code", None), finished_at=datetime.now().isoformat())
+
+    def _work(self, job: dict, request: BacktestRequest, search: SearchSpec | None, *, background=False):
         try:
             value = self._value(request, search, job)
-        except BaseException as error:          # the job is the only reporter
-            with self._jobs_lock:
-                job.update(status="failed", error=f"{type(error).__name__}: {error}",
-                           code=getattr(error, "code", None),
-                           finished_at=datetime.now().isoformat())
-            return
+        except BaseException as error:
+            self._fail_job(job, error)
+            if not background:
+                raise
+            return None
         with self._jobs_lock:
-            job.update(status="succeeded", value=value, finished_at=datetime.now().isoformat())
+            job.update(status="succeeded", value=value if background else None,
+                       finished_at=datetime.now().isoformat())
+        return value
+
+    def _strategy_total(self):
+        if self._strategy_count is None:
+            import pkgutil
+            from strategy import PACKAGE
+            package = import_module(PACKAGE)
+            self._strategy_count = sum(1 for item in pkgutil.iter_modules(package.__path__)
+                                       if not item.ispkg and not item.name.startswith('_'))
+        return self._strategy_count
+
+    def console(self):
+        """One card for strategy research and its backtest runner."""
+        with self._jobs_lock:
+            job = self._jobs.get(self._latest_job, {}).copy()
+        level, summary = {
+            None: ('idle', '暂无回测任务'),
+            'running': ('ok', '回测运行中'),
+            'succeeded': ('ok', '最近回测已完成'),
+            'failed': ('error', '最近回测失败'),
+        }[job.get('status')]
+        try:
+            attempts = self._research.console()['total']
+        except Exception:
+            attempts, level = None, 'error' if level == 'idle' else 'warn'
+        facts = [{'label': '策略数', 'value': self._strategy_total()},
+                 {'label': '回测尝试', 'value': attempts}]
+        if job:
+            facts.extend([{'label': '运行 ID', 'value': job['run_id']},
+                          {'label': '运行中任务', 'value': 1 if job['status'] == 'running' else 0}])
+        if job.get('trials_total'):
+            facts.append({'label': '参数尝试', 'value': f"{job['trials_done']}/{job['trials_total']}"})
+        events = [{'at': job['finished_at'] or job['started_at'], 'label': job['run_id'],
+                   'detail': (job['error'] or summary)[:200], 'level': level}] if job else []
+        return [{'key': 'research', 'label': '策略研究 · 回测', 'level': level,
+                 'summary': f'{self._strategy_total()} 个策略 · {summary}',
+                 'facts': facts, 'events': events, 'detail': 'research.runs'}]
 
     def _job(self, payload: JsonValue) -> PortResult:
         identity = payload.get("id") if isinstance(payload, dict) else None
@@ -1257,10 +1330,66 @@ INTERVAL_SUFFIX = len("-interval-0001")
 class CommandPort:
     """CLI transport operations; no command owns a business execution path."""
 
-    def __init__(self, root: Path, backtests: ModulePort, data: DataPort) -> None:
+    def __init__(self, root: Path, backtests: ModulePort, data: DataPort, *, console=()) -> None:
         self._root = Path(root).resolve()
         self._backtests = backtests
         self._data = data
+        self._console = console
+        self._started_at = time.time()
+        self._snapshot = None
+        self._stop_console = threading.Event()
+        self._console_thread = None
+
+    def start(self):
+        self._snapshot = self._read_console()
+        self._console_thread = threading.Thread(target=self._refresh_console, daemon=True)
+        self._console_thread.start()
+
+    def close(self):
+        self._stop_console.set()
+        if self._console_thread is not None:
+            self._console_thread.join(timeout=1)
+
+    def _refresh_console(self):
+        while not self._stop_console.wait(1):
+            self._snapshot = self._read_console()
+
+    def _read_console(self):
+        modules, errors = [], []
+        for key, label, detail, read in self._console:
+            try:
+                modules.extend(read())
+            except Exception as error:
+                errors.append((label, str(error)))
+                modules.append({'key': key, 'label': label, 'level': 'error', 'summary': str(error)[:200],
+                                'facts': [], 'events': [], 'detail': detail})
+        return {'at': time.time(), 'modules': [self._log_card(modules, errors)] + modules}
+
+    def _log_card(self, modules, errors):
+        """A log is facts that already happened, ordered by when they happened.
+
+        Severity and liveness belong on the line, not ahead of time: promoting
+        running jobs or errors to the top broke the one axis a log has. Current
+        readings live in each module's ``tasks`` and never enter this feed.
+        """
+        events = [dict(event) for module in modules for event in module.get('events', ())]
+        events.extend({'at': datetime.now().isoformat(), 'label': label,
+                       'detail': detail[:200], 'level': 'error'} for label, detail in errors)
+        events.sort(key=lambda event: (
+            datetime.fromisoformat(event['at']).timestamp() if event.get('at') else float('-inf'),
+        ), reverse=True)
+        failed = sum(module['level'] == 'error' for module in modules)
+        warned = sum(module['level'] == 'warn' for module in modules)
+        level = 'error' if failed or errors else 'warn' if warned else 'ok'
+        seconds = int(time.time() - self._started_at)
+        uptime = f'{seconds // 3600} 小时 {(seconds % 3600) // 60} 分' if seconds >= 3600 else f'{seconds // 60} 分'
+        summary = {'ok': '各模块运行正常', 'warn': f'{warned} 个模块需要注意',
+                   'error': f'{failed + len(errors)} 个模块异常'}[level]
+        return {'key': 'service', 'label': '系统日志', 'level': level, 'summary': summary,
+                'facts': [{'label': '运行时间', 'value': uptime},
+                          {'label': '异常模块', 'value': failed + len(errors)},
+                          {'label': '注意模块', 'value': warned}],
+                'events': events[:5], 'detail': 'service.info'}
 
     def handle(self, operation: str, data: JsonValue) -> JsonValue:
         if not isinstance(data, dict):
@@ -1268,6 +1397,8 @@ class CommandPort:
         if operation == "service.info":
             return PortResult("resource", "lianghua:service-info",
                               "urn:lianghua:ui:output:service.info:v1", {"root": str(self._root)})
+        if operation == "system.console":
+            return self._snapshot if self._snapshot is not None else self._read_console()
         if operation == "cli.predict":
             config = _decode_backtest_config(Path(_text(data, "config")).read_bytes())
             account = json.loads(Path(_text(data, "account")).read_text())
@@ -1389,16 +1520,32 @@ class Protocol:
             return [self._problem(request.request_id, "module_failed", str(error))]
 
     def start(self) -> None:
-        for port in self._ports():
+        ports = self._ports()
+        # Prepare the initial status before dispatching any collection jobs.
+        for port in sorted(ports, key=lambda item: item is not self._modules.commands):
             start = getattr(port, "start", None)
             if callable(start):
                 start()
 
     def close(self) -> None:
+        """Close every port once; one failure must not strand the others.
+
+        The data port owns the DuckDB lock. If an earlier port raises, skipping
+        that close leaves the process holding a lock nobody can release, so a
+        graceful stop turns into a forced kill. Collect all failures, finish
+        the chain, then report them together.
+        """
+        errors = []
         for port in reversed(self._ports()):
             close = getattr(port, "close", None)
-            if callable(close):
+            if not callable(close):
+                continue
+            try:
                 close()
+            except Exception as error:
+                errors.append(f'{type(port).__name__}: {type(error).__name__}: {error}')
+        if errors:
+            raise RuntimeError('; '.join(errors))
 
     def _ports(self) -> tuple[ModulePort, ...]:
         unique = []
@@ -1430,10 +1577,10 @@ class Protocol:
 def _job_view(job: dict | None) -> JsonObject:
     """What a caller polling the job sees; an idle job is a state, not an error."""
     if job is None:
-        return {"job_id": None, "running": False, "status": "idle", "phase": None,
+        return {"job_id": None, "run_id": None, "running": False, "status": "idle", "phase": None,
                 "trials_done": 0, "trials_total": 0, "started_at": None,
                 "finished_at": None, "error": None, "code": None, "result": None}
-    return {"job_id": job["job_id"], "running": job["status"] == "running",
+    return {"job_id": job["job_id"], "run_id": job["run_id"], "running": job["status"] == "running",
             "status": job["status"], "phase": job["phase"],
             "trials_done": job["trials_done"], "trials_total": job["trials_total"],
             "started_at": job["started_at"], "finished_at": job["finished_at"],

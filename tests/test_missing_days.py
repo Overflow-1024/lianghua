@@ -5,16 +5,21 @@ hole in the middle of a series, a session before a security listed, a session
 after it delisted, and a row that exists but carries no value for a field the
 caller asked for.
 """
+import json
 import unittest
-from datetime import date
+from datetime import date, datetime
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
+from unittest.mock import patch
+from zoneinfo import ZoneInfo
 
 from market import build_data
 
 from collect.core import Collect
 from collect.methods import Methods
+from collect.sources import Sources
+from protocol import Filter, TableQuery
 
 SESSIONS = ['2025-01-02', '2025-01-03', '2025-01-06', '2025-01-07', '2025-01-08']
 
@@ -88,9 +93,77 @@ class MissingDaysTests(unittest.TestCase):
         self.assertEqual(self.missing(['sz.000002'], start=SESSIONS[0], end=SESSIONS[-1]),
                          {'sz.000002': ['2025-01-02', '2025-01-03']})
 
-    def test_resume_starts_where_the_security_stopped(self):
+    def test_resume_finds_old_holes_inside_the_stored_series(self):
         self.assertEqual(self.missing(['sh.600000'], end=SESSIONS[-1]),
-                         {'sh.600000': ['2025-01-07', '2025-01-08']})
+                         {'sh.600000': ['2025-01-03', '2025-01-07', '2025-01-08']})
+
+    def test_restart_reconciles_old_and_new_gaps_and_retries_empty_results(self):
+        sources = Sources(self.data)
+        source = sources.register({**self.source, 'name': 'Daily fixture', 'method': 'fixture',
+                                   'data_type': 'daily', 'frequency': 'daily', 'defaults': {},
+                                   'fields': ['volume']})
+        self.data.save_calendar('fx', {'sessions': [*SESSIONS, '2025-01-09'],
+                                       'coverage': [{'start': SESSIONS[0], 'end': '2025-01-09'}]})
+        self.data.delete(TableQuery('fx_bars', (Filter('code', 'eq', 'sh.600000'),
+                                               Filter('date', 'eq', '2025-01-07'))))
+        self.data.update_registry(lambda registry: {**registry, 'markets': [{
+            'scope': 'TEST', 'timezone': 'Asia/Shanghai', 'session_close': '15:00',
+            'calendar': 'calendar:fx', 'collect': {'default': ['prices'], 'data': {
+                'prices': {'source': source['id'], 'codes': ['sh.600000', 'sh.600001']}}},
+        }]})
+        now = datetime(2025, 1, 8, 16, tzinfo=ZoneInfo('Asia/Shanghai')).timestamp()
+        # This pre-existing plan had already advanced past the old hole. The
+        # last two trading sessions passed while the service was stopped.
+        first = Collect(sources, self.methods)
+        first._state('collection_schedules', 'market:TEST', {
+            'kind': 'market', 'market': 'TEST', 'enabled': True, 'last_session': '2025-01-06',
+            'next_at': now - 86400, 'delay_seconds': 1800,
+        })
+        first.close()
+        collector = Collect(sources, self.methods)
+        calls = []
+
+        def fetch(_source, request):
+            calls.append((request['codes'], request['start'], request['end']))
+            rows = [] if len(calls) == 1 else [
+                {'code': 'sh.600000', 'date': day, 'volume': 100.0}
+                for day in ('2025-01-03', '2025-01-07', '2025-01-08')]
+            return {'records': rows, 'raw': [], 'scope': {}}
+
+        self.methods.handlers['fixture'] = fetch
+        try:
+            with patch('collect.core.time.time', return_value=now), patch.object(collector, '_loop'):
+                collector.start()
+            collector.tick(now)
+            state = collector.handle('collection.automatic', {'market': 'TEST'})
+            self.assertEqual(state['last_outcome'], 'partial')
+            self.assertEqual(state['targets'][0]['coverage_pending'], 3)
+            self.assertIn('expected daily bars are still missing', state['schedule_error'])
+            facts = {fact['label']: fact['value'] for fact in collector.console()[0]['facts']}
+            self.assertEqual(facts.get('待补日线'), 3)
+            collector.tick(state['next_run_at'])
+            self.assertEqual(self.methods.pending_days(source, ['sh.600000'], end='2025-01-08'), {})
+            state = collector.handle('collection.automatic', {'market': 'TEST'})
+            self.assertEqual(state['last_outcome'], 'succeeded')
+            self.assertEqual(state['targets'][0]['coverage_pending'], 0)
+            event = collector.console()[0]['events'][0]
+            self.assertEqual((event.get('market'), event.get('requested_end'), event.get('data_as_of')),
+                             ('TEST', '2025-01-08', '2025-01-08'))
+            audit = self.data.scan(TableQuery('collection_audit')).table.to_pylist()
+            self.assertTrue(audit)
+            self.assertTrue(all('incoming' in json.loads(row['settings']) for row in audit))
+            self.assertEqual(calls, [(['sh.600000'], '2025-01-03', '2025-01-08')] * 2)
+            self.assertEqual(self.data.table('lake:fx_bars').num_rows, 10)
+        finally:
+            collector.close()
+        restored = Collect(sources, self.methods)
+        try:
+            with patch('collect.core.time.time', return_value=now + 600), patch.object(restored, '_loop'):
+                restored.start()
+            restored.tick(now + 600)
+            self.assertEqual(len(calls), 2)
+        finally:
+            restored.close()
 
     def test_an_unknown_code_is_reported_for_every_session_it_could_trade(self):
         self.assertEqual(sorted(self.missing(['sz.000003'], start=SESSIONS[0],
