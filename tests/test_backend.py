@@ -609,7 +609,50 @@ class ProtocolTests(unittest.TestCase):
         ]
         card = port._log_card([{'level': 'warn', 'events': events}], [])
         self.assertEqual([item['label'] for item in card['events']],
-                         ['UTC', '正常 4', '正常 3', '正常 2', '正常 1'])
+                         ['UTC', '正常 4', '正常 3', '正常 2', '正常 1', '正常 0', '日线缺失', '采集读数'])
+        facts = {item['label']: item for item in card['facts']}
+        self.assertIn('注意模块', facts)
+        self.assertEqual(facts['注意模块']['value'], 1)
+
+    def test_system_events_survive_a_new_port_and_never_duplicate_on_replay(self):
+        from backend import CommandPort
+        from market import build_data
+        from protocol import SQLQuery
+
+        with TemporaryDirectory() as root:
+            data = build_data(Path(root))
+            events = [{'at': '2026-11-28T10:00:00', 'service': 'collection',
+                       'label': '日线采集', 'detail': '完成', 'level': 'ok'}]
+            port = CommandPort(root, None, data)
+            port._record_events(events)
+            port._record_events(events)  # the console tick replays the same fact
+            stored = data.scan(SQLQuery('SELECT count(*) AS n FROM system_events')).table.to_pylist()[0]['n']
+            self.assertEqual(stored, 1)
+
+            # A fresh port reads the persisted fact without any module in memory.
+            restarted = CommandPort(root, None, data)
+            card = restarted._log_card([], [])
+            self.assertEqual(len(card['events']), 1)
+            self.assertEqual(card['events'][0]['label'], '日线采集')
+            service = data.scan(SQLQuery('SELECT service FROM system_events')).table.to_pylist()[0]['service']
+            self.assertEqual(service, 'collection')
+            data.close()
+
+    def test_system_log_count_facts_keep_the_names_for_hover(self):
+        from backend import CommandPort
+
+        port = CommandPort(".", None, None)
+        modules = [
+            {'key': 'collection', 'label': '行情采集 · 数据源', 'level': 'error',
+             'summary': '代理不可用', 'events': [], 'facts': []},
+            {'key': 'radar', 'label': '雷达', 'level': 'warn',
+             'summary': '数据过期', 'events': [], 'facts': []},
+        ]
+        card = port._log_card(modules, [])
+        facts = {item['label']: item for item in card['facts']}
+        self.assertEqual(facts['异常模块']['value'], 1)
+        self.assertIn('行情采集 · 数据源：代理不可用', facts['异常模块']['detail'])
+        self.assertIn('雷达：数据过期', facts['注意模块']['detail'])
 
     def test_a_second_backtest_job_is_refused_while_one_is_running(self):
         import threading

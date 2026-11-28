@@ -216,9 +216,9 @@ class Collect:
         pending = [task['coverage_pending'] for plan in enabled for task in plan.get('targets', {}).values()
                    if task.get('coverage_pending') is not None]
         now = time.time()
-        blocked = next(((plan['market'], task['source_id'], reason)
-                        for plan in enabled for target, task in plan['targets'].items()
-                        if (reason := self._target_block(plan, target, now, running, busy))), None)
+        blocked = [(plan['market'], task['source_id'], reason)
+                   for plan in enabled for target, task in plan['targets'].items()
+                   if (reason := self._target_block(plan, target, now, running, busy))]
         schedule_failed = ((bool(enabled) and not scheduler) or scheduler_error is not None
                            or any(plan.get('error') for plan in plans))
         next_at = min((plan['next_at'] for plan in enabled if plan.get('next_at') is not None),
@@ -234,16 +234,12 @@ class Collect:
         # Facts keep one type discipline: numbers are counts, instants are text.
         # The plan stores next_at as epoch seconds; sending it raw makes the UI
         # render a million-digit count instead of a time.
-        raw_next = next_at
-        overdue = (enabled and isinstance(raw_next, (int, float))
-                   and not isinstance(raw_next, bool) and raw_next < now)
         if isinstance(next_at, (int, float)) and not isinstance(next_at, bool):
             next_at = datetime.fromtimestamp(next_at, ZoneInfo('Asia/Shanghai')).strftime('%Y-%m-%d %H:%M:%S')
         facts = [
             {'label': '自动续采', 'value': '已开启' if enabled else '未开启'},
             {'label': '状态', 'value': '运行中' if running or busy else '空闲'},
             {'label': '下次续采', 'value': next_at},
-            {'label': '计划状态', 'value': '已到期' if overdue else '正常'},
             {'label': '最近结果', 'value': JOB_SUMMARY.get(latest.get('last_outcome'), '暂无')},
             {'label': '正在采集', 'value': f'{active} 个任务'},
         ]
@@ -254,9 +250,13 @@ class Collect:
         if planning and not active:
             facts.append({'label': '阶段', 'value': '准备采集'})
         if blocked:
-            market, source, reason = blocked
-            subject = sources.get(source, {}).get('name') or source
-            facts.append({'label': '阻塞原因', 'value': f'{markets[market] or market} · {subject} · {BLOCK_SUMMARY[reason]}'})
+            # One compact count on the card; every blocker stays reachable in
+            # the hover detail instead of the first one claiming a whole row.
+            detail = '；'.join(
+                f'{markets[market] or market} · {sources.get(source, {}).get("name") or source}'
+                f' · {BLOCK_SUMMARY.get(reason, reason)}'
+                for market, source, reason in blocked)
+            facts.append({'label': '阻塞', 'value': f'{len(blocked)} 项', 'detail': detail})
         if stalled:
             # One fact for all stalled tasks: the card is an overview, not a
             # per-task dump. Each named task still has its own live counter above.
@@ -267,7 +267,7 @@ class Collect:
         return [{
             'key': 'collection', 'label': '行情采集 · 数据源',
             'level': ('error' if schedule_failed or source_error
-                      else 'warn' if overdue or stalled else 'ok' if enabled else 'idle'),
+                      else 'warn' if stalled else 'ok' if enabled else 'idle'),
             'summary': (('自动续采已开启' if enabled else '自动续采未开启')
                         + f' · {len(sources)} 个数据源' if markets else '未登记市场'),
             'facts': facts if markets else [],

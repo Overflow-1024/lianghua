@@ -16,7 +16,7 @@ const NAV: {id: string; label: string; icon: string; route: Route}[] = [
   {id: 'market', label: '行情', icon: 'market', route: {name: 'market'}},
   {id: 'strategies', label: '策略研究', icon: 'strategies', route: {name: 'strategies', list: DEFAULT_LIST}},
   {id: 'radar', label: '雷达', icon: 'radar', route: {name: 'radar'}},
-  {id: 'data', label: '数据中心', icon: 'data', route: {name: 'data'}},
+  {id: 'data', label: '中控台', icon: 'data', route: {name: 'data'}},
 ];
 
 // The sidebar lists destinations, not actions and not consequences: "新建回测"
@@ -61,7 +61,7 @@ export default function Workspace() {
         </div>
       </aside>
 
-      <main className="content" data-od-id="workspace">
+      <main className={`content${route.name === 'data' ? ' console-page' : ''}`} data-od-id="workspace">
         {route.name === 'market' && <Market />}
         {route.name === 'strategies' && <Strategies list={route.list} />}
         {route.name === 'strategy' && <StrategyDetail strategyKey={route.key} />}

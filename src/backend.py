@@ -1339,6 +1339,61 @@ class CommandPort:
         self._snapshot = None
         self._stop_console = threading.Event()
         self._console_thread = None
+        self._define_events()
+
+    # One append-only fact table for the whole system. Module events and read
+    # failures used to exist only in the last in-memory snapshot; a restart
+    # erased them. Each row is keyed by what happened, so the once-a-second
+    # console refresh replays the same facts without growing the table.
+    _EVENT_COLUMNS = {
+        'event_id': 'VARCHAR', 'at': 'VARCHAR', 'service': 'VARCHAR',
+        'level': 'VARCHAR', 'label': 'VARCHAR', 'detail': 'VARCHAR',
+        'payload': 'JSON',
+    }
+
+    def _define_events(self):
+        if self._data is None:
+            return
+        # Append-only: no updatable columns. A replayed fact is skipped, never
+        # rewritten, so what was observed stays what was recorded.
+        self._data.define(TableDef('system_events', self._EVENT_COLUMNS,
+                                   ('event_id',), ()))
+
+    def _record_events(self, events):
+        if self._data is None or not events:
+            return
+        from hashlib import sha256
+        rows = []
+        for event in events:
+            detail = str(event.get('detail') or '')[:2000]
+            label = str(event.get('label') or '')
+            at = event.get('at') or ''
+            raw = '|'.join((str(at), str(event.get('level') or ''), label, detail))
+            # `service` is table metadata only; the payload stays the exact
+            # event the module published, so readers see the original shape.
+            payload = {key: value for key, value in event.items() if key != 'service'}
+            rows.append({
+                'event_id': sha256(raw.encode('utf-8')).hexdigest(),
+                'at': str(at), 'service': str(event.get('service') or ''),
+                'level': str(event.get('level') or ''), 'label': label, 'detail': detail,
+                'payload': payload,
+            })
+        self._data.put_rows('system_events', rows, keys=('event_id',),
+                            on_conflict='skip')
+
+    def _stored_events(self, limit):
+        """Newest facts from the shared table, or None when no store is present."""
+        if self._data is None:
+            return None
+        try:
+            # Keys are hashed, so read in insertion order by rowid: a replayed
+            # fact keeps its original place and never jumps to the top.
+            sql = ('SELECT payload FROM lake.main.system_events '
+                   'ORDER BY rowid DESC LIMIT ?')
+            rows = self._data.scan(SQLQuery(sql, (limit,))).table.to_pylist()
+        except Exception:
+            return None
+        return [json.loads(row['payload']) for row in rows]
 
     def start(self):
         self._snapshot = self._read_console()
@@ -1363,6 +1418,14 @@ class CommandPort:
                 errors.append((label, str(error)))
                 modules.append({'key': key, 'label': label, 'level': 'error', 'summary': str(error)[:200],
                                 'facts': [], 'events': [], 'detail': detail})
+        events = []
+        for module in modules:
+            for event in module.get('events', ()):
+                events.append(dict(event, service=module.get('key', '')))
+        events.extend({'at': datetime.now().isoformat(), 'service': 'service',
+                       'label': label, 'detail': str(detail)[:200], 'level': 'error'}
+                      for label, detail in errors)
+        self._record_events(events)
         return {'at': time.time(), 'modules': [self._log_card(modules, errors)] + modules}
 
     def _log_card(self, modules, errors):
@@ -1372,12 +1435,23 @@ class CommandPort:
         running jobs or errors to the top broke the one axis a log has. Current
         readings live in each module's ``tasks`` and never enter this feed.
         """
-        events = [dict(event) for module in modules for event in module.get('events', ())]
-        events.extend({'at': datetime.now().isoformat(), 'label': label,
-                       'detail': detail[:200], 'level': 'error'} for label, detail in errors)
-        events.sort(key=lambda event: (
-            datetime.fromisoformat(event['at']).timestamp() if event.get('at') else float('-inf'),
-        ), reverse=True)
+        # The shared table is the fact source; the in-memory modules are only a
+        # fallback for callers without a store. Both keep one axis: when it
+        # happened, newest first. Current readings stay in each module's tasks.
+        # The rail is a scroll viewport: cap it high enough that history can
+        # actually scroll, but bounded so a stalled console cannot ship a huge
+        # snapshot every second.
+        events = self._stored_events(200)
+        if events is None:
+            events = [dict(event, service=module.get('key', ''))
+                      for module in modules for event in module.get('events', ())]
+            events.extend({'at': datetime.now().isoformat(), 'service': 'service',
+                           'label': label, 'detail': detail[:200], 'level': 'error'}
+                          for label, detail in errors)
+            events.sort(key=lambda event: (
+                datetime.fromisoformat(event['at']).timestamp() if event.get('at') else float('-inf'),
+            ), reverse=True)
+            events = events[:20]
         failed = sum(module['level'] == 'error' for module in modules)
         warned = sum(module['level'] == 'warn' for module in modules)
         level = 'error' if failed or errors else 'warn' if warned else 'ok'
@@ -1385,11 +1459,27 @@ class CommandPort:
         uptime = f'{seconds // 3600} 小时 {(seconds % 3600) // 60} 分' if seconds >= 3600 else f'{seconds // 60} 分'
         summary = {'ok': '各模块运行正常', 'warn': f'{warned} 个模块需要注意',
                    'error': f'{failed + len(errors)} 个模块异常'}[level]
+
+        # A count is the card's reading; the names behind it belong to hover.
+        # Keeping them in a `detail` field preserves the compact number without
+        # a second panel or a second copy of the same fact.
+        def describe(items):
+            return '；'.join(
+                f"{item.get('label') or item.get('key') or '未命名模块'}：{item.get('summary', '')}"
+                for item in items)
+
+        error_fact = {'label': '异常模块', 'value': failed + len(errors)}
+        error_detail = describe([module for module in modules if module.get('level') == 'error']
+                                + [{'label': label, 'summary': detail} for label, detail in errors])
+        if error_detail:
+            error_fact['detail'] = error_detail
+        warn_fact = {'label': '注意模块', 'value': warned}
+        warn_detail = describe([module for module in modules if module.get('level') == 'warn'])
+        if warn_detail:
+            warn_fact['detail'] = warn_detail
         return {'key': 'service', 'label': '系统日志', 'level': level, 'summary': summary,
-                'facts': [{'label': '运行时间', 'value': uptime},
-                          {'label': '异常模块', 'value': failed + len(errors)},
-                          {'label': '注意模块', 'value': warned}],
-                'events': events[:5], 'detail': 'service.info'}
+                'facts': [{'label': '运行时间', 'value': uptime}, error_fact, warn_fact],
+                'events': events[:20], 'detail': 'service.info'}
 
     def handle(self, operation: str, data: JsonValue) -> JsonValue:
         if not isinstance(data, dict):

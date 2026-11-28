@@ -6,7 +6,8 @@ export interface ConsoleModule {
   label: string;
   level: 'ok' | 'warn' | 'error' | 'idle';
   summary: string;
-  facts: {label: string; value: string | number | null}[];
+  /** `detail` is the hover-only breakdown behind a compact count. */
+  facts: {label: string; value: string | number | null; detail?: string}[];
   /** Current readings of work in flight. One task, one progress bar.
    *  `label` is the human name; `id` is the stable machine identifier for diagnosis.
    *  `records` is rows written so far — the live proof a data gap is closing. */

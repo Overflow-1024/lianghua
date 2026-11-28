@@ -6,7 +6,7 @@ import unittest
 from datetime import datetime, timedelta
 from pathlib import Path
 from threading import Event, Semaphore, Thread, current_thread
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from zoneinfo import ZoneInfo
 
 from collect.core import Collect
@@ -133,6 +133,21 @@ class AutomaticMarketTests(unittest.TestCase):
         self.assertEqual(facts['自动续采'], '已开启')
         self.assertEqual(facts['下次续采'], '2026-11-11 15:00:00')
         self.assertEqual(facts['最近结果'], '部分完成')
+
+    def test_console_does_not_turn_a_due_plan_into_a_stale_alarm(self):
+        """The scheduler ticks every second; 'due' is an instant, not an alert."""
+        self.enable(instant(11, 15, 0))
+        key = 'market:TEST'
+        plan = self.collect._state('collection_schedules', key)
+        plan['targets']['daily']['next_at'] = instant(11, 14, 59) + 30
+        self.collect._state('collection_schedules', key, plan)
+        with patch.object(self.collect, '_thread', Mock(is_alive=lambda: True)):
+            card = next(item for item in self.collect.console()
+                        if item['key'] == 'collection')
+        facts = {item['label']: item['value'] for item in card['facts']}
+        self.assertNotIn('计划状态', facts)
+        self.assertEqual(facts['下次续采'], '2026-11-11 14:59:30')
+        self.assertEqual(card['level'], 'ok')
 
     def test_system_view_reads_bounded_job_rows_and_counts_older_active_jobs(self):
         for day in range(1, 8):
@@ -296,8 +311,9 @@ class AutomaticMarketTests(unittest.TestCase):
             self.assertEqual(target.get('blocked_reason'), 'permission_denied')
             self.assertEqual(target['coverage_pending'], 2)
             with patch('collect.core.time.time', return_value=now):
-                facts = {item['label']: item['value'] for item in self.collect.console()[0]['facts']}
-            self.assertIn('访问权限', facts.get('阻塞原因', ''))
+                facts = {item['label']: item for item in self.collect.console()[0]['facts']}
+            self.assertEqual(facts['阻塞']['value'], '1 项')
+            self.assertIn('访问权限', facts['阻塞']['detail'])
             self.collect.tick(now + 299)
             self.assertEqual(run.call_count, 1)
             self.collect.tick(now + 300)
@@ -305,6 +321,18 @@ class AutomaticMarketTests(unittest.TestCase):
         target, = self.collect.handle('collection.automatic', {'market': 'TEST'})['targets']
         self.assertIsNone(target['blocked_reason'])
         self.assertEqual(target['last_session'], '2026-11-11')
+
+    def test_console_lists_every_blocker_instead_of_only_the_first(self):
+        self.enable(instant(11, 15))
+        key = 'market:TEST'
+        plan = self.collect._state('collection_schedules', key)
+        plan['targets']['daily']['blocked_reason'] = 'proxy_unavailable'
+        plan['targets']['daily2'] = {**plan['targets']['daily'], 'blocked_reason': 'permission_denied'}
+        self.collect._state('collection_schedules', key, plan)
+        facts = {item['label']: item for item in self.collect.console()[0]['facts']}
+        self.assertEqual(facts['阻塞']['value'], '2 项')
+        self.assertIn('代理不可用', facts['阻塞']['detail'])
+        self.assertIn('访问权限', facts['阻塞']['detail'])
 
     def test_linked_observation_market_shares_switch_but_uses_its_own_cutoff(self):
         now = instant(11, 16)

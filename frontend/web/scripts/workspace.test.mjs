@@ -53,12 +53,15 @@ test('the data page observes one stream and writes only after user events', asyn
  // Injecting it here is the same seam a server render uses; it must never turn
  // into a protocol request from the page itself.
  const snapshot={status:'live',value:{at:1,modules:[
-  {key:'service',label:'系统日志',level:'ok',summary:'各模块运行正常',facts:[
-   {label:'运行时间',value:'2 分'}],
+  {key:'service',label:'系统日志',level:'error',summary:'1 个模块异常',facts:[
+   {label:'运行时间',value:'2 分'},
+   {label:'异常模块',value:1,detail:'行情采集 · 数据源：代理不可用'}],
    events:[{at:'2026-11-27T15:30:41',label:'沪深 · 日线采集',
     detail:'从新浪采集 新浪不复权日线（daily_sina）成功，处理 5204 条',level:'ok'},
    {at:'2026-11-28T09:12:07',label:'场内ETF · 日线采集',
-    detail:'从新浪采集 ETF 不复权日线完成，处理 1476 条',level:'ok'}],detail:'service.info'},
+    detail:'从新浪采集 ETF 不复权日线完成，处理 1476 条',level:'ok'},
+   {at:'2026-11-28T10:02:11',label:'沪深 · 复权事实',
+    detail:'采集 复权事实已中断，数据源代理不可用',level:'error'}],detail:'service.info'},
   {key:'collection',label:'行情采集 · 数据源',level:'ok',summary:'自动续采未开启 · 1 个数据源',facts:[
    {label:'自动续采',value:'未开启'},{label:'状态',value:'运行中'},{label:'排队等待',value:'2 个任务'}],
    tasks:[{label:'新浪不复权日线',id:'daily_sina',done:37,total:5204,at:null,records:12840}],
@@ -86,6 +89,16 @@ test('the data page observes one stream and writes only after user events', asyn
   // A log is ordered by time of day, not by date only: same-day lines read in order.
   assert.ok(tree.html.includes('11-27 15:30:41'),'log needs the time of day');
   assert.ok(tree.html.includes('11-28 09:12:07'),'log keeps ISO instants readable');
+  assert.match(tree.html,/中控台/,'the page is named after its role, not its data source');
+  assert.equal((tree.html.match(/class="module-events log-rail"/g)??[]).length,1,
+   'all history lives in one rail, not one feed per card');
+  assert.ok(!tree.html.includes('日志流'),'a single log region needs no visible title');
+  assert.ok(tree.html.includes('aria-label="系统日志"'),'the untitled rail still names itself for assistive tech');
+  assert.ok(!tree.html.includes('aria-label="行情采集 · 数据源 日志"'),
+   'a card summarises its own state and no longer owns a log feed');
+  assert.ok(tree.html.includes('title="行情采集 · 数据源：代理不可用"'),
+   'an anomaly count reveals the module names on hover');
+  assert.ok(tree.html.includes('11-28 10:02:11'),'the rail is not clipped to three lines');
   // A reading lives in its own progress block with an ARIA value, never as a
   // bar glued under each log entry.
   assert.ok(tree.html.includes('class="module-tasks"'),'progress belongs to a dedicated task block');
@@ -96,6 +109,12 @@ test('the data page observes one stream and writes only after user events', asyn
   // makes a running backfill look stuck.
   assert.ok(tree.html.includes('已补 ')&&tree.html.includes('12,840'),
    'a live task shows how many rows it has written');
+  // 37/5204 rounds to 1%, which used to render a zero-width fill and read as
+  // "stopped". Keep the real sub-percent reading and a visible stop instead.
+  assert.ok(tree.html.includes('0.7%'),'a sub-percent ratio keeps its honest decimal reading');
+  assert.ok(tree.html.includes('width:max(6px, 1%)'),'the fill never collapses below a visible stop');
+  assert.ok(tree.html.includes('已处理 37，共 5204，0.7%'),
+   'assistive tech gets the ratio behind a rounded percentage');
   assert.ok(tree.html.includes('title="新浪不复权日线 · daily_sina"'),
    'the display name is human but the machine id stays reachable');
   assert.ok(tree.html.includes('lamp ok active'),'an in-flight task animates its lamp');
@@ -131,6 +150,27 @@ test('console observation is one SSE stream, not a set of polled reads',async()=
  assert.ok(!css.includes('event-bar'),'log lines must not carry progress styling');
  assert.match(css,/transform:scale\(1\.32\)/,'the lamp must animate on the compositor');
  assert.match(css,/\.lamp\.queued\{animation:lamp-live 2\.8s/,'queued work needs its own slower cadence');
+ // A viewport-height cap on the card ignored where the card sits below the
+ // header, so the page grew past the fold and the wheel left the rail. The
+ // console now owns a fixed-height surface and only the rail scrolls.
+ assert.match(css,/\.content\.console-page\{[^}]*height:calc\(100dvh - 56px\)[^}]*display:flex/,
+  'the console page is a viewport-height flex surface');
+ assert.match(css,/\.content\.console-page>\.console-layout\{[^}]*flex:1 1 auto/,
+  'the board takes the remaining height instead of growing the page');
+ assert.match(css,/\.log-rail-card\{[^}]*height:100%[^}]*min-height:0/,
+  'the rail card fills its grid row, not a guessed viewport cap');
+ assert.match(css,/\.log-rail\{[^}]*flex:1[^}]*min-height:0[^}]*overflow-y:auto[^}]*overscroll-behavior:contain/,
+  'the rail shrinks inside the card and scrolls on its own axis');
+ assert.ok(!/\.log-rail-card\{[^}]*max-height:calc\(100vh/.test(css),
+  'a viewport-height cap would push the card below the fold again');
+ assert.match(css,/\.console-cards\{[^}]*grid-auto-rows:max-content[^}]*overflow-y:auto/,
+  'rows take their content height and the grid scrolls instead of overlapping cards');
+ assert.ok(!/\.console-cards\{[^}]*align-content:start/.test(css),
+  'align-content:start squeezed auto rows and pushed the tall card onto the next row');
+ assert.ok(!/\.console-cards>\.card\{[^}]*align-self:start/.test(css),
+  'a card no longer needs to force its own height once rows size to content');
+ assert.match(css,/@media \(prefers-reduced-motion:reduce\)/,
+  'the visible stop still has a static fallback');
 });
 
 test('the run page sends one trimmed server configuration path after submission', async()=>{
@@ -183,7 +223,7 @@ test('the sidebar lists destinations, and creating or opening a run is not one',
   // "新建回测" is an action and "回测结果" is whatever you last opened, so
   // neither can be a peer of 行情 — they live at #/runs/new and #/runs/<id>.
   assert.deepEqual(nav.map(n=>n.props['data-od-id']),['nav-market','nav-strategies','nav-radar','nav-data']);
-  assert.match(tree.html,/行情/);assert.match(tree.html,/数据中心/);
+  assert.match(tree.html,/行情/);assert.match(tree.html,/中控台/);
   assert.doesNotMatch(tree.html,/数据审核|数据同步|营销/);
   assert.equal(f.calls.length,0);
   nav.find(node=>node.props['data-od-id']==='nav-radar').props.onClick();

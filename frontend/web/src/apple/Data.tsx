@@ -53,6 +53,23 @@ const DRILLDOWN: Record<string, () => void> = {
   radar: () => go({name: 'radar'}),
 };
 
+/** One log feed for the whole console. Events are history, not card property. */
+function LogPanel({events}: {events: ConsoleModule['events']}) {
+  // No visible title: the page already says this is the control room, and a
+  // single log region has nothing to distinguish it from. The ARIA name stays
+  // for assistive tech; the scroll container stays inside the card.
+  return <Card className="log-rail-card">
+    <div className="module-events log-rail" role="log" aria-label="系统日志">
+      {events.length === 0 ? <div className="muted">暂无已完成事件</div> : events.map((event, index) =>
+        <div className="event-row" key={`${event.at}-${index}`}>
+          <time className="event-time" dateTime={event.at ?? undefined}>{stamp(event.at)}</time>
+          <span className={`event-dot ${event.level}`} aria-hidden="true" />
+          <span className={`event-line ${event.level}`} title={event.detail}>{event.detail}</span>
+        </div>)}
+    </div>
+  </Card>;
+}
+
 function ModuleCard({item, onRefresh, busy, controls}: {
   item: ConsoleModule;
   onRefresh: () => void;
@@ -77,7 +94,10 @@ function ModuleCard({item, onRefresh, busy, controls}: {
     {controls}
     {item.facts.length > 0 && <div className="module-facts">
       {item.facts.map(fact => <div key={fact.label}
-        className={`module-fact${fact.label === '阻塞原因' ? ' wide' : ''}`}>
+        className={`module-fact${fact.detail ? ' has-detail' : ''}`}
+        title={fact.detail}
+        tabIndex={fact.detail ? 0 : undefined}
+        aria-label={fact.detail ? `${fact.label} ${factValue(fact.value)}，${fact.detail}` : undefined}>
         <span className="lb">{fact.label}</span>
         {/* A changed key remounts just this value, so the one-shot highlight
             marks a new fact rather than repainting every fact every second. */}
@@ -87,34 +107,33 @@ function ModuleCard({item, onRefresh, busy, controls}: {
     {item.tasks && item.tasks.length > 0 && <div className="module-tasks">
       {item.tasks.map(task => {
         const measured = task.total > 0;
-        const pct = measured ? Math.min(100, Math.round(task.done / task.total * 100)) : 0;
+        const ratio = measured ? Math.min(1, task.done / task.total) : 0;
+        const pct = Math.round(ratio * 100);
+        // Rounding to whole percent turns 0.5% into 0% and makes a live job
+        // look stopped. Keep one decimal while the ratio is under one percent.
+        const pctLabel = measured
+          ? ratio > 0 && ratio < 0.01 ? `${(ratio * 100).toFixed(1)}%` : `${pct}%`
+          : '';
         return <div className="task-row" key={task.label}>
           <div className="task-head">
             <span className="task-label" title={task.id ? `${task.label} · ${task.id}` : task.label}>{task.label}</span>
             <span className="task-count">
-              {measured ? `${task.done}/${task.total}` : '进行中'}
+              {measured ? `${task.done}/${task.total} · ${pctLabel}` : '进行中'}
               {!!task.records && <span className="task-written"> · 已补 {task.records.toLocaleString()} 行</span>}
             </span>
           </div>
           {/* One reading, one bar. total=0 is indeterminate: omit aria-valuenow
-              rather than claiming a false 0% for work we cannot measure. */}
+              rather than claiming a false 0% for work we cannot measure. A tiny
+              but real ratio still gets a visible stop; CSS owns the floor. */}
           <div className={`task-track${measured ? '' : ' indeterminate'}`}
             role="progressbar" aria-label={`${task.label} 采集进度`}
             aria-valuemin={0} aria-valuemax={measured ? task.total : undefined}
-            aria-valuenow={measured ? task.done : undefined}>
-            <span style={measured ? {width: `${pct}%`} : undefined} />
+            aria-valuenow={measured ? task.done : undefined}
+            aria-valuetext={measured ? `已处理 ${task.done}，共 ${task.total}，${pctLabel}` : undefined}>
+            <span style={measured ? {width: `max(6px, ${pct}%)`} : undefined} />
           </div>
         </div>;
       })}
-    </div>}
-    {item.events.length > 0 && <div className="module-events" role="log" aria-label={`${item.label} 日志`}>
-      {item.events.map((event, index) => <div className="event-row" key={`${event.at}-${index}`}>
-        <time className="event-time" dateTime={event.at ?? undefined}>{stamp(event.at)}</time>
-        <span className={`event-dot ${event.level}`} aria-hidden="true" />
-        {/* A log line reads left to right: when, how serious, what happened.
-            Full text stays in the DOM; CSS truncation is visual only. */}
-        <span className={`event-line ${event.level}`} title={event.detail}>{event.detail}</span>
-      </div>)}
     </div>}
   </Card>;
 }
@@ -157,6 +176,8 @@ export default function Data() {
   })();
   const selected = sourceList[0]?.id || '';
   const collection = state?.modules.find(item => item.key === 'collection');
+  // History lives once, in the right-hand rail. Cards keep current readings.
+  const logs = state?.modules.find(item => item.key === 'service')?.events ?? [];
   const facts = collection?.facts ?? [];
   const running = factValue(facts.find(fact => fact.label === '状态')?.value ?? null) === '运行中';
   const autoEnabled = facts.find(fact => fact.label === '自动续采')?.value === '已开启';
@@ -186,8 +207,8 @@ export default function Data() {
   ];
 
   return <>
-    <PageHead eyebrow="System" title="系统总览"
-      subtitle="各模块状态由后端持续推送；开关和命令只在明确操作后执行"
+    <PageHead eyebrow="System" title="中控台"
+      subtitle="模块只归纳自己的状态与问题；所有日志集中在右侧竖列，开关和命令只在明确操作后执行"
       actions={<span className="inline stream-status">
         <span className={`stream-dot ${state ? 'live' : consoleState.status}`} aria-hidden="true" />
         <span className="faint" style={{fontSize: 12}}
@@ -198,16 +219,19 @@ export default function Data() {
 
     {error && <Notice tone="error">{errorMessage(error)}</Notice>}
 
-    <div className="console-cards">
-      {state ? state.modules.map(item => <ModuleCard key={item.key} item={item}
-        busy={busy} controls={controlsFor(item)}
-        onRefresh={() => void refresh.invoke({})} />) :
-        <Card title="连接中"><div className="muted" style={{padding: '24px 0'}}>
-          {consoleState.status === 'retrying' ? '状态连接中断，正在重连…' : '正在连接状态流…'}
-        </div></Card>}
+    <div className="console-layout">
+      <div className="console-cards">
+        {state ? state.modules.map(item => <ModuleCard key={item.key} item={item}
+          busy={busy} controls={controlsFor(item)}
+          onRefresh={() => void refresh.invoke({})} />) :
+          <Card title="连接中"><div className="muted" style={{padding: '24px 0'}}>
+            {consoleState.status === 'retrying' ? '状态连接中断，正在重连…' : '正在连接状态流…'}
+          </div></Card>}
+      </div>
+      <LogPanel events={logs} />
     </div>
 
-    <details className="adv" style={{marginTop: 18}} onToggle={event => setDiagnosticsOpen(event.currentTarget.open)}>
+    <details className="adv console-adv" onToggle={event => setDiagnosticsOpen(event.currentTarget.open)}>
       <summary>诊断与采集命令（开发入口）</summary>
       <div className="adv-body">
         <div className="inline" style={{marginBottom: 14}}>
