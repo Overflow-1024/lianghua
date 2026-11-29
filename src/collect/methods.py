@@ -2307,6 +2307,15 @@ class CollectionError(RuntimeError):
         self.evidence = list(evidence)
 
 
+# A brokered egress hands a process a proxy address, not a capability: the
+# address is inherited by every child forever, the capability expires with the
+# session that issued it. The refusal then arrives as an ordinary error from
+# outside this package, so the message is the only handle left. Treating it as
+# a per-code failure instead allowed one expired token to fail 5224 securities
+# one at a time before the job was allowed to stop.
+PROXY_TEXT = ('execution capability', 'proxy authentication')
+
+
 def source_block(error):
     """Classify failures shared by the whole source, even through adapter wrappers."""
     from urllib.error import HTTPError
@@ -2315,7 +2324,7 @@ def source_block(error):
     while error is not None:
         if isinstance(error, PermissionError):
             return 'permission_denied'
-        if isinstance(error, ProxyError):
+        if isinstance(error, ProxyError) or any(text in str(error) for text in PROXY_TEXT):
             return 'proxy_unavailable'
         if (isinstance(error, HTTPError) and error.code == 401
                 or isinstance(error, RequestsHTTPError) and error.response is not None

@@ -32,6 +32,20 @@ class RetryVerdictTests(unittest.TestCase):
             retry_verdict('300114: security is not in the registered catalogue'),
             'fact')
 
+    def test_an_expired_broker_capability_blocks_the_whole_source(self):
+        # The proxy address is inherited by every child; the capability that
+        # makes it work dies with the session that issued it. Left as a per-code
+        # error it would fail 5224 securities one at a time.
+        from collect.methods import source_block
+
+        class BrokerProtocolError(RuntimeError):
+            pass
+
+        self.assertEqual(
+            source_block(BrokerProtocolError('execution capability 已过期')),
+            'proxy_unavailable')
+        self.assertIsNone(source_block(ValueError('one notice is required')))
+
     def test_unknown_failures_are_not_pretended_to_be_network_errors(self):
         self.assertEqual(retry_verdict('DataError: column type differs: date'), 'blocked')
         self.assertEqual(retry_verdict('OutOfMemoryException: failed to allocate'), 'blocked')

@@ -1294,11 +1294,13 @@ class Collect:
                 reason = ' | '.join(str(item.get('error') or '')
                                     for item in result.get('failures') or ()) or str(result.get('error') or '')
                 verdict = retry_verdict(reason)
-                delay = retry_delay(attempt + 1) if verdict == 'retry' else None
-                if delay is None and verdict == 'blocked':
-                    # Unrecognised: keep the historical five-minute probe
-                    # instead of guessing an interval that hides the problem.
-                    delay = RETRY_BASE
+                # Every complaint except the market's own silence earns the
+                # same backoff. What it must not earn is an unbounded one: the
+                # probe used to restart its own counter, so a shortfall that
+                # could never close — one security suspended in 2011 — kept the
+                # daily target pinned to that session and re-walked the whole
+                # universe every five minutes, weekends included.
+                delay = None if verdict == 'fact' else retry_delay(attempt + 1)
                 if delay is None:
                     # Either the market answered "nothing here" or the wire has
                     # had enough tries. Move the session on so the queue drains;
@@ -1309,7 +1311,7 @@ class Collect:
                 else:
                     retry = now + int(time.monotonic() - started) + delay
                     changes.update(next_at=retry, retry_at=retry,
-                                   retry_count=attempt + 1 if verdict == 'retry' else 0)
+                                   retry_count=0 if verdict == 'fact' else attempt + 1)
             else:
                 changes.update(last_session=end.isoformat(), retry_at=None, retry_count=0)
                 changes['next_at'] = (now + (time.monotonic() - started) + interval if interval else
