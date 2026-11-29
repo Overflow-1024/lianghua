@@ -36,10 +36,15 @@ class EtfMarketTests(TestCase):
         directory = pd.DataFrame([{'代码': 'sh510300', '名称': '沪深300ETF'},
                                   {'代码': 'sz159998', '名称': '计算机ETF'}])
 
+        # The request covers a date range, so the stub must return every session
+        # in it. Returning only ``end`` left the reconciliation legitimately
+        # reporting a gap, and the test read that honest ``partial`` as a bug.
         def daily(source, request):
-            records = [{'code': code, 'date': request['end'], 'open': 1.0, 'close': 1.2,
+            sessions = [day for day in self.data.calendar('cn_a')['sessions']
+                        if request['start'] <= day <= request['end']]
+            records = [{'code': code, 'date': day, 'open': 1.0, 'close': 1.2,
                         'low': .9, 'high': 1.3, 'volume': 1200, 'amount': 1320}
-                       for code in request['codes']]
+                       for code in request['codes'] for day in sessions]
             return {'records': records, 'raw': [], 'scope': {}}
 
         methods = Methods(self.data, {'sina_daily': daily})
@@ -69,8 +74,9 @@ class EtfMarketTests(TestCase):
                          'sz.159998')
         for code in ('sh.510300', '510300', 'sz.159998', '159998'):
             with self.subTest(code=code):
+                # Two sessions in the requested range, so two bars.
                 self.assertEqual(self.views.handle('data.bars', {'code': code})['candles'],
-                                 [[1.0, 1.2, .9, 1.3]])
+                                 [[1.0, 1.2, .9, 1.3], [1.0, 1.2, .9, 1.3]])
         self.assertEqual(self.views.handle('data.search', {'q': '599999'}), {'items': []})
         self.assertEqual(self.views.handle('data.bars', {'code': '599999'})['candles'], [])
         self.assertEqual(self.views.handle('data.bars', {'code': 'sh.599999'})['candles'], [])

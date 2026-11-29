@@ -1,12 +1,11 @@
-import {useCallback, useEffect, useState} from 'react';
-import {useDisplay, useOperation} from '../interaction/model';
+import {useState} from 'react';
+import {useOperation} from '../interaction/model';
 import {amount, errorMessage, missing, number} from '../shared/format';
 import {Card, DataTable, Empty, Notice, PageHead, Tag} from './ui';
 import type {Column} from './ui';
 
 const target = 'apple:radar';
 const operation = 'radar.scan';
-const refreshMs = 60_000;
 
 const statuses = {
   unavailable: {label: '缺少数据', tone: undefined},
@@ -58,21 +57,18 @@ const columns: Column<Item>[] = [
 
 export default function Radar() {
   const [query, setQuery] = useState('');
-  const port = useDisplay();
+  // useOperation reads once on mount and resets on unmount. That is the whole
+  // refresh story: a private timer here would be a second, unaudited writer
+  // that the operation channel never sees.
   const scan = useOperation<Scan>(target, operation);
   const {invoke} = scan;
   const pending = scan.status === 'pending';
   const q = query.trim().toLowerCase();
   const rows = scan.value?.items.filter(row => row.code.toLowerCase().includes(q) || row.name.toLowerCase().includes(q)) ?? [];
 
-  const refresh = useCallback(() => {
-    if (port.snapshot().targets?.[target]?.operations?.[operation]?.status !== 'pending') void invoke();
-  }, [invoke, port]);
-
-  useEffect(() => {
-    const timer = window.setInterval(refresh, refreshMs);
-    return () => window.clearInterval(timer);
-  }, [refresh]);
+  const refresh = () => {
+    if (!pending) void invoke();
+  };
 
   return <section data-od-id="radar-page">
     <PageHead title="雷达" actions={<>
