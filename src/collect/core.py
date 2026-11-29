@@ -1153,7 +1153,11 @@ class Collect:
             state = previous.get(name, {})
             for field in ('last_session', 'last_run_at', 'last_outcome', 'last_job_id', 'last_job_ids',
                           'retry_at', 'retry_count', 'error', 'coverage_pending', 'blocked_reason'):
-                if field in state:
+                # A retry clock belongs to the process that set it. The jobs it
+                # was waiting on are declared interrupted on startup, so a new
+                # process inherits the watermark and not the waiting: otherwise
+                # an eight-hour-old retry from a dead session is served first.
+                if field in state and not (startup and field in ('retry_at', 'retry_count')):
                     target[field] = state[field]
             source = registered.get(target['source_id'], {})
             daily = source.get('data_type') == 'daily' or source.get('method') == 'daily'
