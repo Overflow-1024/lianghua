@@ -1904,11 +1904,23 @@ class Methods:
         scan port refuses table functions, which is what expanding a JSON array
         into rows needs. A chain is as long as a record was republished, so this
         is a handful of lookups, not a loop over the log.
+
+        This does not remove the asymptotic cost. One JSON document holds both
+        the hashes and the pages, so matching a hash still reads every page
+        stored beside it; past a few gigabytes that reaches the memory ceiling.
+        A provenance view must not take the database down while it is also
+        collecting, so an exhausted ceiling is reported as a result.
         """
         digest, found, seen = _sha256(record), [], set()
         while digest is not None and digest not in seen and len(found) < EVIDENCE_DEPTH:
             seen.add(digest)
-            hop = self._evidence_hop(digest)
+            try:
+                hop = self._evidence_hop(digest)
+            except DataError as error:
+                if 'Out of Memory' not in str(error):
+                    raise
+                return [{'status': 'unavailable', 'reason': 'the audit log is larger than '
+                                                            'the memory ceiling allows to scan'}]
             # A hash filed without a usable page is not evidence of anything.
             if hop is None or hop['raw'] is None:
                 break
@@ -1930,15 +1942,17 @@ class Methods:
                                          || '].raw_page') AS BIGINT)) AS raw,
                    json_extract_string(settings, '$.incoming[' || CAST(seat - 1 AS VARCHAR)
                                        || '].previous_record_hash') AS previous
-            FROM (SELECT settings, list_position(hashes, ?) AS seat
-                  FROM (SELECT settings,
-                               json_extract_string(settings, '$.incoming[*].record_hash') AS hashes
-                        FROM collection_audit
-                        WHERE json_type(settings, '$.incoming') = 'ARRAY'))
+            FROM (SELECT settings,
+                         list_position(json_extract_string(settings, '$.incoming[*].record_hash'), ?) AS seat
+                  FROM collection_audit
+                  -- Hash list only for the rows that can match. This spares the
+                  -- array work, not the scan: the page still sits in the same
+                  -- document, so the row that matches is as expensive as before.
+                  WHERE strpos(CAST(settings AS VARCHAR), ?) > 0)
             WHERE seat IS NOT NULL
             ORDER BY json_extract_string(settings, '$.collected_at') DESC NULLS LAST
             LIMIT 1
-        """, (digest,))).table.to_pylist()
+        """, (digest, digest))).table.to_pylist()
         return rows[0] if rows else None
 
     def evidence(self, version):

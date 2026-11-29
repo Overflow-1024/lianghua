@@ -690,6 +690,14 @@ class CollectionTests(unittest.TestCase):
             self.assertEqual(methods.record_evidence(orphan),
                              [{'page': 'orphan'},
                               {'status': 'missing', 'record_hash': 'f' * 64}])
+            # A provenance view must not take the database down with it: past
+            # the memory ceiling the answer is a result, not an exception.
+            with patch.object(methods, '_evidence_hop',
+                              side_effect=DataError('query_failed',
+                                                    'Out of Memory Error: could not allocate')):
+                self.assertEqual(methods.record_evidence(head),
+                                 [{'status': 'unavailable', 'reason': 'the audit log is larger '
+                                                                      'than the memory ceiling allows to scan'}])
             # The same record republished later is still the same record; its
             # newest account is the one to follow.
             methods.log({'collected_at': '2026-05-01T00:00:00+00:00',
