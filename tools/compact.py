@@ -27,10 +27,22 @@ def inventory(root):
                   key=lambda item: item[1], reverse=True)
 
 
+def resolve(root, target):
+    """A name that exists on disk is the name; anything else is a source id.
+
+    ``cn_a`` is an identity whose rows live in a hashed table, while
+    ``run_equity`` is a table already. Guessing one shape for both silently
+    compacted the wrong relation, so look first.
+    """
+    if (root / 'data' / 'parquet' / target).is_dir():
+        return target
+    return table_name(f'{target}/bars')
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('targets', nargs='*',
-                        help='table names, or a source identity such as cn_a for its bars table')
+                        help='table names (run_equity), or a source identity (cn_a) for its bars table')
     parser.add_argument('--project', default='.')
     parser.add_argument('--dry-run', action='store_true')
     options = parser.parse_args()
@@ -53,7 +65,7 @@ def main():
 
     bus = DataBus(DataStore(root))
     for target in options.targets:
-        name = target if target.startswith('source_') else table_name(f'{target}/bars')
+        name = resolve(root, target)
         before = bus.compact(name)
         print(f'{name}: {before} 个文件 -> 1' if before else f'{name}: 已是单文件')
     return 0
