@@ -662,6 +662,43 @@ class CollectionTests(unittest.TestCase):
             audit = bus.scan(TableQuery('collection_audit')).table.to_pylist()
             self.assertIn(logged, [json.loads(row['settings']) for row in audit])
 
+    def test_evidence_walks_the_revision_chain_without_reading_the_whole_log(self):
+        from collect.methods import Methods, _sha256
+
+        with tempfile.TemporaryDirectory() as root:
+            methods = Methods(DataBus(DataStore(Path(root))), {})
+            head, middle, first = ({'code': 'A', 'value': n} for n in (3, 2, 1))
+            methods.log({'collected_at': '2026-01-01T00:00:00+00:00',
+                         'incoming': [{'record_hash': _sha256(first), 'raw_page': 0}],
+                         'raw': [{'page': 'first'}]})
+            methods.log({'collected_at': '2026-02-01T00:00:00+00:00',
+                         'incoming': [{'record_hash': _sha256(middle),
+                                       'previous_record_hash': _sha256(first), 'raw_page': 0}],
+                         'raw': [{'page': 'middle'}]})
+            methods.log({'collected_at': '2026-03-01T00:00:00+00:00',
+                         'incoming': [{'record_hash': _sha256(head),
+                                       'previous_record_hash': _sha256(middle), 'raw_page': 0}],
+                         'raw': [{'page': 'head'}]})
+            self.assertEqual(methods.record_evidence(head),
+                             [{'page': 'head'}, {'page': 'middle'}, {'page': 'first'}])
+            # A predecessor nobody filed is named rather than silently dropped.
+            orphan = {'code': 'B', 'value': 9}
+            methods.log({'collected_at': '2026-04-01T00:00:00+00:00',
+                         'incoming': [{'record_hash': _sha256(orphan),
+                                       'previous_record_hash': 'f' * 64, 'raw_page': 0}],
+                         'raw': [{'page': 'orphan'}]})
+            self.assertEqual(methods.record_evidence(orphan),
+                             [{'page': 'orphan'},
+                              {'status': 'missing', 'record_hash': 'f' * 64}])
+            # The same record republished later is still the same record; its
+            # newest account is the one to follow.
+            methods.log({'collected_at': '2026-05-01T00:00:00+00:00',
+                         'incoming': [{'record_hash': _sha256(middle),
+                                       'previous_record_hash': _sha256(first), 'raw_page': 0}],
+                         'raw': [{'page': 'middle-again'}]})
+            self.assertEqual(methods.record_evidence(head),
+                             [{'page': 'head'}, {'page': 'middle-again'}, {'page': 'first'}])
+
     def test_methods_publish_accepts_non_security_packets_and_source_id_is_authoritative(self):
         from collect.methods import Methods
 

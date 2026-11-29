@@ -112,6 +112,12 @@ def _sha256(value) -> str:
     return hashlib.sha256(_canonical(value)).hexdigest()
 
 
+# A revision chain is bounded by how many times one record was republished, not
+# by how many records exist. The cap only exists to stop a cycle in the audit
+# log from recursing; reaching it is truncation, not a missing predecessor.
+EVIDENCE_DEPTH = 64
+
+
 def _calendar_coverage(ranges):
     parsed = []
     if not isinstance(ranges, list):
@@ -1885,23 +1891,55 @@ class Methods:
                 "records_count": len(rows), "offset": offset, "limit": limit, "total": len(rows)}
 
     def record_evidence(self, record):
-        with self.data.transaction(readonly=True):
-            rows = self.data.scan(TableQuery('collection_audit')).table.to_pylist()
-        bindings = {}
-        for row in rows:
-            event = json.loads(row['settings']) if isinstance(row['settings'], str) else row['settings']
-            for item in event.get('incoming', []):
-                index = item.get('raw_page')
-                if type(index) is int and 0 <= index < len(event.get('raw', [])):
-                    bindings[item['record_hash']] = (event['raw'][index], item.get('previous_record_hash'))
+        """Every raw page behind one record, following the revisions backwards.
+
+        The chain is edges stored inside a JSON document, so the database cannot
+        see it. Asking about one record used to deserialise every audit row into
+        Python — 16,701 documents, about ten gigabytes — to rebuild a map of all
+        of them and then walk it. That is a join the engine can do: each hop is
+        a point lookup by ``record_hash``, and only the page it lands on crosses
+        into Python.
+
+        Hops are separate statements rather than one recursive query because the
+        scan port refuses table functions, which is what expanding a JSON array
+        into rows needs. A chain is as long as a record was republished, so this
+        is a handful of lookups, not a loop over the log.
+        """
         digest, found, seen = _sha256(record), [], set()
-        while digest in bindings and digest not in seen:
+        while digest is not None and digest not in seen and len(found) < EVIDENCE_DEPTH:
             seen.add(digest)
-            raw, digest = bindings[digest]
-            found.append(raw)
-        if digest is not None and found:
+            hop = self._evidence_hop(digest)
+            # A hash filed without a usable page is not evidence of anything.
+            if hop is None or hop['raw'] is None:
+                break
+            found.append(json.loads(hop['raw']) if isinstance(hop['raw'], str) else hop['raw'])
+            digest = hop['previous']
+        if digest is not None and found and len(found) < EVIDENCE_DEPTH:
             found.append({'status': 'missing', 'record_hash': digest})
         return found
+
+    def _evidence_hop(self, digest):
+        """The raw page filed under ``digest`` and the hash it replaced.
+
+        The newest snapshot wins: the same record republished later is still the
+        same record, and its predecessor is the one worth following.
+        """
+        rows = self.data.scan(SQLQuery("""
+            SELECT ((json_extract(settings, '$.raw')) ->
+                       CAST(json_extract(settings, '$.incoming[' || CAST(seat - 1 AS VARCHAR)
+                                         || '].raw_page') AS BIGINT)) AS raw,
+                   json_extract_string(settings, '$.incoming[' || CAST(seat - 1 AS VARCHAR)
+                                       || '].previous_record_hash') AS previous
+            FROM (SELECT settings, list_position(hashes, ?) AS seat
+                  FROM (SELECT settings,
+                               json_extract_string(settings, '$.incoming[*].record_hash') AS hashes
+                        FROM collection_audit
+                        WHERE json_type(settings, '$.incoming') = 'ARRAY'))
+            WHERE seat IS NOT NULL
+            ORDER BY json_extract_string(settings, '$.collected_at') DESC NULLS LAST
+            LIMIT 1
+        """, (digest,))).table.to_pylist()
+        return rows[0] if rows else None
 
     def evidence(self, version):
         if version in self._evidence:
