@@ -56,6 +56,33 @@ class AutomaticMarketTests(unittest.TestCase):
         with patch('collect.core.time.time', return_value=now):
             return self.collect.handle('collection.set_automatic', {'market': '测试', 'enabled': True})
 
+    def test_a_caught_up_fact_table_waits_out_its_reconcile_interval(self):
+        # A dimension table that already covers the last close has nothing to
+        # learn from the next one. Taking every session walked 5224 securities
+        # a day and held one of the two collection slots while it did, so the
+        # daily backfill queued behind it all weekend.
+        self.bus.save_calendar('test', {
+            'sessions': ['2026-11-09', '2026-11-10', '2026-11-11', '2026-11-12',
+                         '2026-11-13', '2026-11-16', '2026-11-17', '2026-11-18'],
+            'coverage': [{'start': '2026-11-09', 'end': '2026-11-18'}],
+        })
+        market = self.collect._market_config('TEST')
+        plan = {'last_session': '2026-11-17', 'delay_seconds': 1800, 'every_days': 7,
+                'last_run_at': datetime(2026, 11, 17, 15, 0, tzinfo=TZ).isoformat()}
+        self.assertEqual(self.collect._market_next(market, plan, instant(17, 20)),
+                         datetime(2026, 11, 24, 15, 0, tzinfo=TZ).timestamp())
+        # Behind by a session changes nothing: the request is 'latest', so one
+        # sweep covers the universe either way. The interval is the whole cost
+        # control, not the ledger.
+        plan['last_session'] = '2026-11-16'
+        self.assertEqual(self.collect._market_next(market, plan, instant(17, 20)),
+                         datetime(2026, 11, 24, 15, 0, tzinfo=TZ).timestamp())
+        # A pending retry outranks the interval; a reconcile that failed must
+        # not be parked for a week.
+        plan['retry_at'] = instant(17, 21)
+        self.assertEqual(self.collect._market_next(market, plan, instant(17, 20)),
+                         instant(17, 21))
+
     def test_market_schedule_uses_calendar_and_runs_latest_after_close(self):
         state = self.enable(instant(11, 15, 0))
         self.assertEqual(state['market'], 'TEST')

@@ -30,6 +30,12 @@ RETRYABLE = ('SSLError', 'SSL:', 'UNEXPECTED_EOF', 'Max retries', 'Timeout',
              'RemoteDisconnected', '网络接收错误', 'Tunnel connection')
 FACTUAL = ('no observations', 'not in the registered catalogue')
 RETRY_BASE, RETRY_CAP, RETRY_LIMIT = 300, 1800, 4
+# How often a fact table is reconciled when it has nothing outstanding. The
+# registry already says what these are — ``data_type: market_facts`` — and the
+# scheduler already reads that field to decide whether a target has a session
+# watermark. It just never drew the second conclusion: a table with no time
+# series has no session cadence to follow.
+FACT_RECONCILE_DAYS = 7
 
 
 def retry_verdict(error):
@@ -1067,6 +1073,10 @@ class Collect:
         local = datetime.fromtimestamp(now, zone)
         today = local.date()
         last = date.fromisoformat(plan['last_session']) if plan.get('last_session') else None
+        if plan.get('retry_at') is None:
+            wait = self._reconcile_at(plan, now)
+            if wait is not None:
+                return wait
         previous = [left for left, _ in coverage if left <= today]
         start = min(last + timedelta(days=1), today) if last else min(previous, default=today)
         if not _calendar_covers(coverage, start, today):
@@ -1081,6 +1091,26 @@ class Collect:
         if not future or not _calendar_covers(coverage, today, future[0]):
             raise CalendarCoverageError('calendar does not cover the next session')
         return self._session_at(market, plan, future[0])
+
+    @staticmethod
+    def _reconcile_at(plan, now):
+        """When a fact table may be reconciled again, or None to take the session.
+
+        A fact table is a dimension, not a time series: it changes when a
+        corporate action is announced, not when the market closes. Reconciling
+        it every session walked 5224 securities to learn nothing, and it held
+        one of the two collection slots while it did — the daily backfill queued
+        behind it all weekend.
+
+        ``last_session`` cannot throttle this, because the request is
+        ``command: latest``: one sweep covers the whole universe however far
+        behind the ledger says it is. Only the previous run's start can.
+        """
+        every, run_at = plan.get('every_days'), plan.get('last_run_at')
+        if not every or not run_at:
+            return None
+        earliest = datetime.fromisoformat(run_at).timestamp() + every * 86400
+        return earliest if earliest > now else None
 
     def _market_plan(self, name, enabled):
         if type(enabled) is not bool:
@@ -1127,6 +1157,8 @@ class Collect:
                     target[field] = state[field]
             source = registered.get(target['source_id'], {})
             daily = source.get('data_type') == 'daily' or source.get('method') == 'daily'
+            if source.get('data_type') == 'market_facts':
+                target['every_days'] = FACT_RECONCILE_DAYS
             if not state and not daily:
                 target['last_session'] = saved.get('last_session')
             if not previous and interval and saved.get('poll_seconds') == interval and saved.get('retry_at'):
