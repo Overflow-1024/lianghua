@@ -1,6 +1,7 @@
 """Collection inputs, task state and scheduling; no provider or file I/O."""
 from __future__ import annotations
 import os
+import random
 import socket
 import threading
 import time
@@ -19,6 +20,40 @@ from .methods import source_block
 # uses (status / conclusion) and it keeps the table small enough to read.
 RUNNING, WAITING, FINISHED = 'running', 'awaiting_publish', 'finished'
 OUTCOMES = ('succeeded', 'partial', 'failed', 'cancelled', 'interrupted')
+
+# A retry only pays off when the wire failed. "The market had nothing to give"
+# is an answer, not an outage, and retrying it forever is what kept a suspended
+# stock in the queue. AWS Well-Architected REL05-BP03 lists the
+# undifferentiated retry as an anti-pattern for this exact reason.
+RETRYABLE = ('SSLError', 'SSL:', 'UNEXPECTED_EOF', 'Max retries', 'Timeout',
+             'timed out', 'URLError', 'ConnectionError', 'ConnectionReset',
+             'RemoteDisconnected', '网络接收错误', 'Tunnel connection')
+FACTUAL = ('no observations', 'not in the registered catalogue')
+RETRY_BASE, RETRY_CAP, RETRY_LIMIT = 300, 1800, 4
+
+
+def retry_verdict(error):
+    """Split a failed run into 'retry' (wire), 'fact' (market) or 'blocked'."""
+    text = str(error or '')
+    if any(marker in text for marker in RETRYABLE):
+        return 'retry'
+    if any(marker in text for marker in FACTUAL):
+        return 'fact'
+    return 'blocked'
+
+
+def retry_delay(attempt):
+    """Capped exponential backoff with jitter, or None once exhausted.
+
+    The first wait stays exactly ``RETRY_BASE``: callers schedule against a
+    precise instant, and jitter there would push a due target off its own
+    boundary. Later waits spread out, which is where collision actually hurts.
+    """
+    if attempt > RETRY_LIMIT:
+        return None
+    wait = min(RETRY_CAP, RETRY_BASE * 2 ** (attempt - 1))
+    return wait + (random.uniform(0, wait * 0.1) if attempt > 1 else 0)
+
 LEGAL = {
     (None, 'submit'): RUNNING,
     (None, 'fail'): FINISHED,
@@ -415,8 +450,23 @@ class Collect:
         if catalogue and not request.get('codes'):
             request = {**request, 'codes': [row['code'] for row in
                        self.methods.record_rows(self.sources.get(catalogue))]}
-        return self._run(source, self.methods.prepare_request(source, request),
-                         split=source.get('data_type') != 'quotes')
+        result = self._run(source, self.methods.prepare_request(source, request),
+                           split=source.get('data_type') != 'quotes')
+        if result.get('outcome') == 'succeeded':
+            return result
+        reason = (' | '.join(str(item.get('error') or '') for item in result.get('failures') or ())
+                  or str(result.get('error') or ''))
+        # A dead provider deserves a second opinion; a market that had nothing
+        # to give does not, and a data-contract error would fail twice the same
+        # way. Only the wire earns the switch.
+        if retry_verdict(reason) != 'retry':
+            return result
+        for backup in self.sources.fallbacks(source['id']):
+            alt = self._run(backup, self.methods.prepare_request(backup, request),
+                            split=backup.get('data_type') != 'quotes')
+            if alt.get('outcome') == 'succeeded':
+                return {**alt, 'fallback_from': source['id']}
+        return result
 
     @staticmethod
     def _join(packets):
@@ -451,6 +501,46 @@ class Collect:
         if observed:
             result['data_as_of'] = max(observed)
         return result
+
+    # One commit writes one Parquet file, so the commit boundary decides how
+    # many files a table ends up with. Counting securities made that a property
+    # of how many securities exist rather than how much data arrived: 5,169
+    # codes at 25 per commit became 207 commits and 1,776 files of ~9,500 rows
+    # each, and every later scan had to open all of them. Count rows instead.
+    BATCH_ROWS = 200_000
+
+    @staticmethod
+    def _cost(code, request, missing, starts):
+        """Rows this security is expected to return. Grouping only, never a limit."""
+        if missing is not None:
+            return max(1, len(missing.get(code) or ()))
+        if starts and starts.get(code):
+            try:
+                span = (date.fromisoformat(str(request['end']))
+                        - date.fromisoformat(str(starts[code]))).days
+            except ValueError:
+                return 1
+            # Sessions per calendar day, so a listing span becomes a row count.
+            return max(1, int(span * 0.68))
+        return 1
+
+    def _batches(self, codes, size, request, missing, starts):
+        """Group codes so one commit lands about ``BATCH_ROWS`` rows.
+
+        A security is never split -- its gap window is one request either way --
+        and the row cap is soft: one code with a decade of holes still gets its
+        own commit instead of starving every other code behind it.
+        """
+        batch, cost = [], 0
+        for code in codes:
+            weight = self._cost(code, request, missing, starts)
+            if batch and (len(batch) >= size or cost + weight > self.BATCH_ROWS):
+                yield batch
+                batch, cost = [], 0
+            batch.append(code)
+            cost += weight
+        if batch:
+            yield batch
 
     def _run(self, source, request, *, starts=None, missing=None, size=25, split=True, market=None):
         source_id = source['id']
@@ -497,9 +587,10 @@ class Collect:
                             running['job_id'] = job['job_id']
                     self._transition(job, 'submit', phase='fetch')
             done = 0
-            for offset in range(0, len(codes), size):
+            for batch in self._batches(codes, size, request, missing, starts):
                 packets = []
-                for code in codes[offset:offset + size]:
+                fetch_started = time.monotonic()
+                for code in batch:
                     if job['job_id'] in self._cancelled:
                         raise RuntimeError('collection cancelled before publish')
                     unit = {**request, **({'codes': [code]} if code is not None else {})}
@@ -541,6 +632,7 @@ class Collect:
                         # batch; only the in-memory counter moves every time.
                         if progress is not None:
                             progress.update(done=done, at=datetime.now().isoformat())
+                publish_started = time.monotonic()
                 if packets:
                     packet = self._join(packets)
                     if job['job_id'] in self._cancelled:
@@ -559,6 +651,13 @@ class Collect:
                     except Exception as error:
                         job['failures'].extend({'code': code, 'error': f'{type(error).__name__}: {error}'}
                             for item in packets for code in item['request'].get('codes', [None]))
+                # Where the time went, kept with the job. "It took five hours"
+                # is not a diagnosis; fetch vs publish vs the rest is, and it
+                # costs two monotonic readings per commit.
+                spent = job.setdefault('spend', {'fetch': 0.0, 'publish': 0.0, 'commits': 0})
+                spent['publish'] += round(time.monotonic() - publish_started, 3)
+                spent['fetch'] += round(publish_started - fetch_started, 3)
+                spent['commits'] += 1
                 self._renew(job)
                 self._save(job)
                 if job.get('blocked_reason'):
@@ -739,7 +838,7 @@ class Collect:
                                   'coverage': self.methods.inspect(source, unit)['coverage']})
                 continue
             requests.append((source, self.methods.prepare_request(source, request), starts, missing, not market_scope))
-        uncovered = None
+        uncovered, uncovered_codes, uncovered_spans = None, set(), []
         for source, request, starts, missing, split in requests:
             job = self._run(source, request, starts=starts, missing=missing,
                             size=spec.get('batch_size', 25), split=split, market=market['scope'])
@@ -749,7 +848,19 @@ class Collect:
             if missing:
                 remaining = self.methods.pending_days(source, list(missing), start=request['start'],
                                                       end=request['end'], fields=request.get('fields'))
-                uncovered += sum(len(set(days) & set(remaining.get(code, ()))) for code, days in missing.items())
+                # Count per code, not as one total: a bare sum reads as a
+                # property of the market, while what it actually is, is a
+                # property of this run's window. Keep both so the sentence
+                # that reaches an operator names its own scope.
+                left = {code: sorted(set(days) & set(remaining.get(code, ())))
+                        for code, days in missing.items()}
+                left = {code: days for code, days in left.items() if days}
+                if left:
+                    uncovered += sum(len(days) for days in left.values())
+                    uncovered_codes.update(left)
+                    span = f"{request['start']}..{request['end']}"
+                    if span not in uncovered_spans:
+                        uncovered_spans.append(span)
         if command == 'check':
             return {'market': market['scope'], 'status': 'complete' if all(
                 plan['coverage']['complete'] for plan in plans) else 'incomplete', 'plans': plans}
@@ -763,7 +874,11 @@ class Collect:
             outcome = 'partial'
         errors = [f"{item['code']}: {item['error']}" for item in failures]
         if uncovered:
-            errors.append(f'{uncovered} expected daily bars are still missing')
+            # The count is only as meaningful as its scope: same number over a
+            # week is a bug, over a decade is a suspension. Say which one.
+            errors.append(f'{uncovered} expected daily bars are still missing for '
+                          f'{len(uncovered_codes)} {"code" if len(uncovered_codes) == 1 else "codes"} '
+                          f'in {" ".join(uncovered_spans)}')
         return {'market': market['scope'], 'outcome': outcome, 'coverage_pending': uncovered,
                 'blocked_reason': next((job['blocked_reason'] for job in jobs if job.get('blocked_reason')), None),
                 'jobs': jobs, 'failures': failures,
@@ -1007,7 +1122,7 @@ class Collect:
         for name, target in plan['targets'].items():
             state = previous.get(name, {})
             for field in ('last_session', 'last_run_at', 'last_outcome', 'last_job_id', 'last_job_ids',
-                          'retry_at', 'error', 'coverage_pending', 'blocked_reason'):
+                          'retry_at', 'retry_count', 'error', 'coverage_pending', 'blocked_reason'):
                 if field in state:
                     target[field] = state[field]
             source = registered.get(target['source_id'], {})
@@ -1106,6 +1221,7 @@ class Collect:
         scope, target = schedule['market'], schedule['target']
         key = 'market:' + scope
         changes = {}
+        attempt = 0
         started = time.monotonic()
         try:
             market = self._market_config(scope)
@@ -1153,6 +1269,7 @@ class Collect:
                 dependency = plan.get('depends_on')
                 if dependency and (current['targets'][dependency].get('last_session') or '') < end.isoformat():
                     return
+                attempt = int(current['targets'][target].get('retry_count') or 0)
                 current['targets'][target]['last_job_ids'] = []
                 self._state('collection_schedules', key, current)
                 self._market_running[scope, target]['market_job'] = True
@@ -1174,15 +1291,35 @@ class Collect:
             if ids:
                 changes['last_job_id'] = ids[-1]
             if outcome != 'succeeded':
-                retry = now + int(time.monotonic() - started) + 300
-                changes.update(next_at=retry, retry_at=retry)
+                reason = ' | '.join(str(item.get('error') or '')
+                                    for item in result.get('failures') or ()) or str(result.get('error') or '')
+                verdict = retry_verdict(reason)
+                delay = retry_delay(attempt + 1) if verdict == 'retry' else None
+                if delay is None and verdict == 'blocked':
+                    # Unrecognised: keep the historical five-minute probe
+                    # instead of guessing an interval that hides the problem.
+                    delay = RETRY_BASE
+                if delay is None:
+                    # Either the market answered "nothing here" or the wire has
+                    # had enough tries. Move the session on so the queue drains;
+                    # the shortfall stays visible through coverage_pending.
+                    changes.update(last_session=end.isoformat(), retry_at=None, retry_count=0)
+                    changes['next_at'] = (now + (time.monotonic() - started) + interval if interval else
+                                          self._market_next(market, {**plan, **changes}, now))
+                else:
+                    retry = now + int(time.monotonic() - started) + delay
+                    changes.update(next_at=retry, retry_at=retry,
+                                   retry_count=attempt + 1 if verdict == 'retry' else 0)
             else:
-                changes.update(last_session=end.isoformat(), retry_at=None)
+                changes.update(last_session=end.isoformat(), retry_at=None, retry_count=0)
                 changes['next_at'] = (now + (time.monotonic() - started) + interval if interval else
                                       self._market_next(market, {**plan, **changes}, now))
         except Exception as error:
-            retry = now + int(time.monotonic() - started) + 300
-            changes.update(error=f'{type(error).__name__}: {error}', next_at=retry, retry_at=retry)
+            verdict = retry_verdict(f'{type(error).__name__}: {error}')
+            delay = (retry_delay(attempt + 1) if verdict == 'retry' else None) or RETRY_BASE
+            retry = now + int(time.monotonic() - started) + delay
+            changes.update(error=f'{type(error).__name__}: {error}', next_at=retry, retry_at=retry,
+                           retry_count=attempt + 1 if verdict == 'retry' else 0)
         finally:
             with self._lock:
                 running = self._market_running.pop((scope, target), {})

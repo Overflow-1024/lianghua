@@ -119,6 +119,15 @@ class DataBus:
     def delete(self, query):
         return self._store.delete(query)
 
+    def compact(self, name):
+        """Merge one table's Parquet files into one. A store capability.
+
+        Kept out of `DataPort` for the same reason as ``scan_files``: merging
+        files is maintenance of the thing that owns them, not an operation a
+        collecting or backtesting module should reach for mid-run.
+        """
+        return self._store.compact(name)
+
     def transaction(self, *, readonly=False):
         return self._store.transaction(readonly=readonly)
 

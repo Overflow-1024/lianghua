@@ -47,7 +47,7 @@ class Sources:
         if not required <= set(source) or set(source) - required - {
                 "category", "data_type", "fields", "storage_id", "dataset_id", "calendar",
                 "provider", "price_basis", "columns", "availability", "source_file",
-                "code_format", "params", "modes", "default"}:
+                "code_format", "params", "modes", "default", "fallback"}:
             raise ValueError("source descriptor fields are invalid")
         identity = source["id"]
         if (not isinstance(identity, str) or not identity
@@ -64,6 +64,9 @@ class Sources:
             raise TypeError("source modes must be a non-empty list")
         if "default" in source and type(source["default"]) is not bool:
             raise TypeError("source default must be boolean")
+        if "fallback" in source and (not isinstance(source["fallback"], list)
+                or any(not isinstance(entry, str) or not entry for entry in source["fallback"])):
+            raise TypeError("source fallback must be a list of source identities")
         if 'code_format' in source:
             re.compile(source['code_format'])
 
@@ -126,6 +129,16 @@ class Sources:
     def list(self) -> list[dict]:
         self._refresh()
         return [self.get(source_id) for source_id in sorted(self._items)]
+
+    def fallbacks(self, source_id: str) -> list[dict]:
+        """Backup providers for one source, in declared priority order.
+
+        Fallbacks exist for wire failures only. A provider that answered "no
+        records in this range" has not failed, and asking its rival the same
+        question just spends another provider's goodwill on the same silence.
+        """
+        return [self.get(identity) for identity in self.get(source_id).get("fallback", ())
+                if identity in self._items]
 
     def select(self, *, mode: str, data_type: str, code: str | None = None) -> dict:
         self._refresh()

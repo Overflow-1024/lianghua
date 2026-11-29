@@ -28,6 +28,27 @@ from urllib.request import Request as URLRequest, urlopen
 DEFAULT_TIMEOUT = 30
 _BAOSTOCK_LOCK = Lock()
 _SINA_LOCK = Lock()
+_HTTP_SESSION = None
+_HTTP_LOCK = Lock()
+
+
+def session():
+    """The one connection pool for provider calls.
+
+    ``requests.get`` opens a new connection per call, so 5,169 securities paid
+    5,169 TCP+TLS handshakes: measured 150 ms each, against 17 ms over a
+    reused connection. The pool is process-wide because the method handlers
+    are constructed per fetch -- a session owned by the instance would be a
+    new pool for every security, which is the cost it is meant to remove.
+    """
+    global _HTTP_SESSION
+    if _HTTP_SESSION is None:
+        with _HTTP_LOCK:
+            if _HTTP_SESSION is None:
+                import requests
+                _HTTP_SESSION = requests.Session()
+    return _HTTP_SESSION
+
 # Relative slack on the daily open/close-in-range test; see Methods.daily_rows.
 _OHLC_SLACK = 1e-4
 
@@ -934,6 +955,7 @@ class Methods:
         self.handlers.setdefault('market_facts', self._collect_market_facts)
         self.handlers.setdefault('code_changes', self._collect_code_changes)
         self._evidence = {}
+        self._calendar_cache = {}
         self.data.define(TableDef('collection_audit', {'id': 'VARCHAR', 'settings': 'JSON'}, ('id',)))
         import requests
         self._http = requests.Session()
@@ -995,6 +1017,18 @@ class Methods:
         with self.data.transaction(readonly=True):
             reference = self.data.source(identity, kind)
             return self.data.table(reference).to_pylist()
+
+    def _stored_calendar(self, dataset):
+        """The dataset's calendar, read once per publish instead of per code.
+
+        The calendar is a property of the dataset, not of the security being
+        fetched, so one job used to ask the same question 5,169 times. It only
+        changes when this collector publishes, and ``publish`` clears the cache
+        -- so the answer is never older than the last commit.
+        """
+        if dataset not in self._calendar_cache:
+            self._calendar_cache[dataset] = self.data.calendar(dataset)
+        return self._calendar_cache[dataset]
 
     def _replace_source_rows(self, identity, kind, rows, keys, types=None):
         reference = self._source_table(identity, kind, rows, keys, types)
@@ -1111,7 +1145,7 @@ class Methods:
             stored = None
             if isinstance(stored_name, str):
                 calendar_dataset = result.get("dataset_id") or source.get("dataset_id")
-                stored = self.data.calendar(calendar_dataset)
+                stored = self._stored_calendar(calendar_dataset)
             elif stored_name is not None:
                 raise ValueError("daily source calendar requires a registered dataset")
             actual = _calendar_payload(packet_calendar) if packet_calendar is not None else None
@@ -1521,6 +1555,9 @@ class Methods:
         return self._deliver(source, packet, dry_run=True)
 
     def publish(self, source: Mapping, packet: Mapping):
+        # A commit may extend the calendar, so the next batch reads it again
+        # rather than trusting a snapshot from before this publish.
+        self._calendar_cache.clear()
         result = self._deliver(source, packet, dry_run=False)
         daily = source.get('method') == 'daily' or source.get('data_type') == 'daily'
         rejected = {item['code'] for item in result['failures']}
@@ -3340,8 +3377,7 @@ class SinaDaily:
 
     @staticmethod
     def get(url):
-        import requests
-        response = requests.get(url, timeout=DEFAULT_TIMEOUT)
+        response = session().get(url, timeout=DEFAULT_TIMEOUT)
         response.raise_for_status()
         return response.text
 
@@ -3714,6 +3750,7 @@ DEFAULT_METHODS = {
     "sina_quotes": SinaQuotes,
     "eastmoney_fundamentals": EastmoneyFundamentals,
     "daily": BaostockDaily,
+    "eastmoney_daily": EastmoneyDaily,
     "baostock_calendar": BaostockCalendar,
     "sina_daily": SinaDaily,
     "fred_series": FredSeries,

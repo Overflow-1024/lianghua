@@ -120,6 +120,7 @@ class DataStore:
             try:
                 connection.execute(f'ATTACH {catalog} AS lake')
                 connection.execute('USE lake.main')
+                self._tune(connection)
                 connection.execute('CREATE TABLE IF NOT EXISTS lake.main._tables '
                                    '(name VARCHAR PRIMARY KEY, definition JSON)')
                 connection.execute('CREATE TABLE IF NOT EXISTS lake.main._files '
@@ -138,6 +139,41 @@ class DataStore:
                 connection.close()
                 self._owners.pop((self._pid, str(self.project)), None)
                 raise
+
+    @staticmethod
+    def _memory_limit():
+        """How much RAM DuckDB may hold, as a decision instead of a default.
+
+        DuckDB takes 80% of the machine and, with no ``temp_directory``, has
+        nowhere to spill. On a 16 GB laptop that is a 12.7 GiB ceiling that
+        the first wide scan hits -- and hitting it raises an error instead of
+        slowing down. A collector that only warns about that error then
+        reports a five-hour run as a success. Half the machine, plus a spill
+        directory, turns the ceiling into a speed limit.
+        """
+        override = (os.environ.get('LIANGHUA_MEMORY_LIMIT') or '').replace(' ', '').upper()
+        if override:
+            for unit in ('TB', 'GB', 'MB', 'KB'):
+                if override.endswith(unit):
+                    number = override[:-len(unit)]
+                    break
+            else:
+                raise DataError('invalid_setting', 'LIANGHUA_MEMORY_LIMIT must look like 4GB')
+            if not number.replace('.', '', 1).isdigit():
+                raise DataError('invalid_setting', 'LIANGHUA_MEMORY_LIMIT must look like 4GB')
+            return override
+        try:
+            total = os.sysconf('SC_PHYS_PAGES') * os.sysconf('SC_PAGE_SIZE')
+        except (AttributeError, ValueError, OSError):
+            return '4GB'
+        return f'{max(1, int(total / (1 << 30) / 2))}GB'
+
+    def _tune(self, connection):
+        """Name the two numbers DuckDB otherwise infers from the host."""
+        spill = self.root / 'temp'
+        spill.mkdir(parents=True, exist_ok=True)
+        connection.execute(f'SET memory_limit={literal(self._memory_limit())}')
+        connection.execute(f'SET temp_directory={literal(str(spill))}')
 
     def close(self):
         with self._lock:
@@ -738,6 +774,24 @@ class DataStore:
                 if select is None:
                     connection.unregister('_batch')
             return TableResult(emptied, 'lake:' + value.name, rows)
+
+    def compact(self, name):
+        """Rewrite a table's Parquet files as one, after appends made many.
+
+        One commit writes one file, which is what keeps a batch write cheap --
+        the cost just moves to every later read. 5,169 securities arriving 25
+        at a time left 1,776 files of ~9,500 rows each, and every scan had to
+        open all of them. ``_replace`` already stages the whole table and drops
+        the stale files at commit, so compaction is that one call.
+        """
+        with self.transaction():
+            files = self._connection.execute(
+                'SELECT count(*) FROM lake.main._files WHERE table_name = ?', [name]).fetchone()[0]
+            if files <= 1:
+                return 0
+            self._replace(name)
+        return files
+
 
     def delete(self, query: TableQuery):
         if query.columns or query.order or query.limit is not None or query.offset:

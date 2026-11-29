@@ -139,6 +139,9 @@ class MissingDaysTests(unittest.TestCase):
             self.assertEqual(state['last_outcome'], 'partial')
             self.assertEqual(state['targets'][0]['coverage_pending'], 3)
             self.assertIn('expected daily bars are still missing', state['schedule_error'])
+            # A count without a scope is not evidence: the same three days
+            # over a week is a defect, over a decade it is a suspension.
+            self.assertIn('for 1 code in 2025-01-03..2025-01-08', state['schedule_error'])
             facts = {fact['label']: fact['value'] for fact in collector.console()[0]['facts']}
             self.assertEqual(facts.get('待补日线'), 3)
             collector.tick(state['next_run_at'])
