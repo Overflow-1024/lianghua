@@ -334,6 +334,23 @@ class AutomaticMarketTests(unittest.TestCase):
         self.assertIn('代理不可用', facts['阻塞']['detail'])
         self.assertIn('访问权限', facts['阻塞']['detail'])
 
+    def test_a_running_target_is_not_also_reported_as_blocked(self):
+        # The stored reason belongs to the run that already ended. A target in
+        # flight was listed under 正在采集 and 阻塞 at once, which reads as two
+        # problems where there is one job doing its work.
+        self.enable(instant(11, 15))
+        key = 'market:TEST'
+        plan = self.collect._state('collection_schedules', key)
+        plan['targets']['daily']['blocked_reason'] = 'proxy_unavailable'
+        self.collect._state('collection_schedules', key, plan)
+        self.collect._market_running['TEST', 'daily'] = {'thread': 0, 'job_id': None,
+                                                         'market_job': False}
+        try:
+            facts = {item['label']: item for item in self.collect.console()[0]['facts']}
+            self.assertNotIn('阻塞', facts)
+        finally:
+            self.collect._market_running.pop(('TEST', 'daily'), None)
+
     def test_linked_observation_market_shares_switch_but_uses_its_own_cutoff(self):
         now = instant(11, 16)
         self.enable(now)

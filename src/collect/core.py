@@ -1480,8 +1480,16 @@ class Collect:
         return self._market_running.copy(), self._active.copy()
 
     def _target_block(self, plan, name, now, running, busy):
+        """What stops this target, in that order. Nothing is blocked while it runs.
+
+        ``blocked_reason`` is what the *last* run said. Reporting it while a new
+        run is in flight put one job under both headings — the console listed
+        the daily target as collecting and blocked at the same time.
+        """
         task = plan['targets'][name]
-        if self._due(task, now) and (plan['market'], name) not in running:
+        if (plan['market'], name) in running:
+            return None
+        if self._due(task, now):
             if self._waits_for_dependency(task, plan['targets'], now):
                 return 'waiting_for_dependency'
             if task['source_id'] in busy:
