@@ -1359,6 +1359,24 @@ class CommandPort:
         self._data.define(TableDef('system_events', self._EVENT_COLUMNS,
                                    ('event_id',), ()))
 
+    @staticmethod
+    def _instant(value):
+        """One column, one clock: an ISO instant in local time, never raw.
+
+        Modules disagree about timezones -- the radar publishes UTC, the
+        collector publishes local wall time -- and the log used to print both
+        verbatim, so a scan at 10:30 local sat above the 06:21 line reading
+        "02:30". The axis was right; the label lied. Normalise at the boundary
+        so a reader never has to know which module wrote the line.
+        """
+        if not value:
+            return ''
+        try:
+            at = datetime.fromisoformat(str(value))
+        except ValueError:
+            return str(value)
+        return (at.astimezone().replace(tzinfo=None) if at.tzinfo is not None else at).isoformat()
+
     def _record_events(self, events):
         if self._data is None or not events:
             return
@@ -1367,7 +1385,7 @@ class CommandPort:
         for event in events:
             detail = str(event.get('detail') or '')[:2000]
             label = str(event.get('label') or '')
-            at = event.get('at') or ''
+            at = self._instant(event.get('at'))
             raw = '|'.join((str(at), str(event.get('level') or ''), label, detail))
             # `service` is table metadata only; the payload stays the exact
             # event the module published, so readers see the original shape.
@@ -1386,14 +1404,23 @@ class CommandPort:
         if self._data is None:
             return None
         try:
-            # Keys are hashed, so read in insertion order by rowid: a replayed
-            # fact keeps its original place and never jumps to the top.
+            # Read a window by write order, then order by when it happened.
+            # `rowid` alone was never an ordering: one insert is a set
+            # operation, so a batch of two events came back in whatever order
+            # the planner chose and the newest line could sit anywhere. The
+            # instant is the one axis a log has. Ordering in Python also lets
+            # rows written before the clock was unified -- still carrying a
+            # "+00:00" suffix that sorts wrongly as text -- land in the right
+            # place instead of waiting for a migration.
             sql = ('SELECT payload FROM lake.main.system_events '
                    'ORDER BY rowid DESC LIMIT ?')
-            rows = self._data.scan(SQLQuery(sql, (limit,))).table.to_pylist()
+            rows = self._data.scan(SQLQuery(sql, (limit * 4,))).table.to_pylist()
         except Exception:
             return None
-        return [json.loads(row['payload']) for row in rows]
+        events = [{**payload, 'at': self._instant(payload.get('at'))}
+                  for payload in (json.loads(row['payload']) for row in rows)]
+        events.sort(key=lambda event: event['at'], reverse=True)
+        return events[:limit]
 
     def start(self):
         self._snapshot = self._read_console()
@@ -1443,7 +1470,7 @@ class CommandPort:
         # snapshot every second.
         events = self._stored_events(200)
         if events is None:
-            events = [dict(event, service=module.get('key', ''))
+            events = [dict(event, service=module.get('key', ''), at=self._instant(event.get('at')))
                       for module in modules for event in module.get('events', ())]
             events.extend({'at': datetime.now().isoformat(), 'service': 'service',
                            'label': label, 'detail': detail[:200], 'level': 'error'}

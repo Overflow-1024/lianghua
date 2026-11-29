@@ -614,6 +614,31 @@ class ProtocolTests(unittest.TestCase):
         self.assertIn('注意模块', facts)
         self.assertEqual(facts['注意模块']['value'], 1)
 
+    def test_a_utc_event_is_stored_and_shown_on_the_local_clock(self):
+        from backend import CommandPort
+        from market import build_data
+        from protocol import SQLQuery
+
+        with TemporaryDirectory() as root:
+            data = build_data(Path(root))
+            port = CommandPort(root, None, data)
+            # The radar publishes UTC, the collector local wall time. Printed
+            # verbatim, a 10:30 scan ranked above the 06:21 line as "02:30".
+            port._record_events([
+                {'at': '2026-11-29T06:21:17', 'service': 'collection',
+                 'label': '日线采集', 'detail': '完成', 'level': 'ok'},
+                {'at': '2026-11-29T02:30:34.682781+00:00', 'service': 'radar',
+                 'label': '扫描', 'detail': '待检查', 'level': 'warn'},
+            ])
+            stored = data.scan(SQLQuery('SELECT "at" FROM system_events')).table.to_pylist()
+            self.assertTrue(all(str(row['at']).endswith('10:30:34.682781') for row in stored
+                                if str(row['at']).startswith('2026-11-29T10')))
+            self.assertFalse([row for row in stored if row['at'].endswith('+00:00')])
+            card = CommandPort(root, None, data)._log_card([], [])
+            self.assertEqual(card['events'][0]['label'], '扫描')
+            self.assertEqual(card['events'][0]['at'], '2026-11-29T10:30:34.682781')
+            data.close()
+
     def test_system_events_survive_a_new_port_and_never_duplicate_on_replay(self):
         from backend import CommandPort
         from market import build_data
