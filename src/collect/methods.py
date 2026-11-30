@@ -117,6 +117,43 @@ def _sha256(value) -> str:
 # log from recursing; reaching it is truncation, not a missing predecessor.
 EVIDENCE_DEPTH = 64
 
+# What a snapshot is, one column per question. The document used to hold the
+# hashes, the pages they point at and the snapshot's own metadata in one JSON
+# value, which made every lookup read the pages of every row it skipped: a
+# column is only read when it is named, a document is read whole. What stays in
+# ``settings`` is what a snapshot *is*; ``digests`` / ``previous`` /
+# ``page_index`` / ``pages`` are what it *says*.
+AUDIT_COLUMNS = {
+    'id': 'VARCHAR',
+    'settings': 'JSON',
+    'collected_at': 'TIMESTAMP',
+    'digests': 'VARCHAR[]',
+    'previous': 'VARCHAR[]',
+    'page_index': 'BIGINT[]',
+    'pages': 'VARCHAR[]',
+}
+
+
+def audit_table() -> TableDef:
+    return TableDef('collection_audit', dict(AUDIT_COLUMNS), ('id',))
+
+
+def _audit_time(text):
+    """The snapshot's own clock, in UTC, or nothing if it cannot be read."""
+    if not isinstance(text, str):
+        return None
+    try:
+        value = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    return value.astimezone(timezone.utc).replace(tzinfo=None) if value.tzinfo else value
+
+
+def _audit_page(page):
+    return None if page is None else json.dumps(page, ensure_ascii=False, sort_keys=True,
+                                                separators=(',', ':'), allow_nan=False)
+
+
 
 def _calendar_coverage(ranges):
     parsed = []
@@ -962,7 +999,7 @@ class Methods:
         self.handlers.setdefault('code_changes', self._collect_code_changes)
         self._evidence = {}
         self._calendar_cache = {}
-        self.data.define(TableDef('collection_audit', {'id': 'VARCHAR', 'settings': 'JSON'}, ('id',)))
+        self.data.define(audit_table())
         import requests
         self._http = requests.Session()
 
@@ -1893,23 +1930,17 @@ class Methods:
     def record_evidence(self, record):
         """Every raw page behind one record, following the revisions backwards.
 
-        The chain is edges stored inside a JSON document, so the database cannot
-        see it. Asking about one record used to deserialise every audit row into
-        Python — 16,701 documents, about ten gigabytes — to rebuild a map of all
-        of them and then walk it. That is a join the engine can do: each hop is
-        a point lookup by ``record_hash``, and only the page it lands on crosses
-        into Python.
+        The chain is edges, and each hop used to be a JSON array lookup inside a
+        document that also carried the pages. A document is read whole, so
+        matching a hash read every page stored beside it — 16,701 of them, ten
+        gigabytes. Hops are now two statements over two different amounts of
+        data: a walk of the narrow hash column to find the row, then a primary
+        key read of that row's pages. Nothing else is touched.
 
         Hops are separate statements rather than one recursive query because the
-        scan port refuses table functions, which is what expanding a JSON array
-        into rows needs. A chain is as long as a record was republished, so this
-        is a handful of lookups, not a loop over the log.
-
-        This does not remove the asymptotic cost. One JSON document holds both
-        the hashes and the pages, so matching a hash still reads every page
-        stored beside it; past a few gigabytes that reaches the memory ceiling.
-        A provenance view must not take the database down while it is also
-        collecting, so an exhausted ceiling is reported as a result.
+        scan port refuses table functions, which is what expanding an array into
+        rows needs. A chain is as long as a record was republished, so this is a
+        handful of lookups, not a loop over the log.
         """
         digest, found, seen = _sha256(record), [], set()
         while digest is not None and digest not in seen and len(found) < EVIDENCE_DEPTH:
@@ -1931,43 +1962,66 @@ class Methods:
         return found
 
     def _evidence_hop(self, digest):
-        """The raw page filed under ``digest`` and the hash it replaced.
+        """The page filed under ``digest`` and the hash it replaced.
 
         The newest snapshot wins: the same record republished later is still the
         same record, and its predecessor is the one worth following.
+
+        Two statements because they read very different amounts. The first walks
+        the hash column — narrow, so a full walk is a few megabytes — and returns
+        a primary key. The second reads that one row's pages. A snapshot can be
+        thirty megabytes, so reading it by key is the difference between one row
+        and the whole table.
         """
         rows = self.data.scan(SQLQuery("""
-            SELECT ((json_extract(settings, '$.raw')) ->
-                       CAST(json_extract(settings, '$.incoming[' || CAST(seat - 1 AS VARCHAR)
-                                         || '].raw_page') AS BIGINT)) AS raw,
-                   json_extract_string(settings, '$.incoming[' || CAST(seat - 1 AS VARCHAR)
-                                       || '].previous_record_hash') AS previous
-            FROM (SELECT settings,
-                         list_position(json_extract_string(settings, '$.incoming[*].record_hash'), ?) AS seat
-                  FROM collection_audit
-                  -- Hash list only for the rows that can match. This spares the
-                  -- array work, not the scan: the page still sits in the same
-                  -- document, so the row that matches is as expensive as before.
-                  WHERE strpos(CAST(settings AS VARCHAR), ?) > 0)
-            WHERE seat IS NOT NULL
-            ORDER BY json_extract_string(settings, '$.collected_at') DESC NULLS LAST
-            LIMIT 1
+            SELECT id, seat FROM (
+                SELECT id, collected_at, list_position(digests, ?) AS seat
+                FROM collection_audit
+                WHERE list_contains(digests, ?)) WHERE seat IS NOT NULL
+            ORDER BY collected_at DESC NULLS LAST, id DESC LIMIT 1
         """, (digest, digest))).table.to_pylist()
-        return rows[0] if rows else None
+        if not rows:
+            return None
+        row = self.data.scan(SQLQuery(
+            "SELECT pages, page_index, previous FROM collection_audit WHERE id = ?",
+            (rows[0]['id'],))).table.to_pylist()
+        if not row:
+            return None
+        seat, snapshot = int(rows[0]['seat']), row[0]
+        pages, index = snapshot['pages'] or [], snapshot['page_index'] or []
+        place = index[seat - 1] if seat <= len(index) else None
+        raw = pages[place] if place is not None and 0 <= place < len(pages) else None
+        previous = snapshot['previous'] or []
+        return {'raw': raw, 'previous': previous[seat - 1] if seat <= len(previous) else None}
 
     def evidence(self, version):
         if version in self._evidence:
             return self._evidence[version]
-        rows = self.data.scan(SQLQuery("""
-            SELECT settings FROM collection_audit
-            WHERE json_extract(settings, '$.snapshot_id') = to_json(CAST(? AS VARCHAR))
-              AND json_type(settings, '$.raw') = 'ARRAY'
-            ORDER BY id LIMIT 1
+        found = self.data.scan(SQLQuery("""
+            SELECT id FROM collection_audit
+            WHERE json_extract_string(settings, '$.snapshot_id') = CAST(? AS VARCHAR)
+            ORDER BY collected_at DESC NULLS LAST, id DESC LIMIT 1
         """, (version,))).table.to_pylist()
-        if not rows:
+        if not found:
             return {}
+        rows = self.data.scan(SQLQuery(
+            "SELECT settings, pages, digests, previous, page_index FROM collection_audit "
+            "WHERE id = ?", (found[0]['id'],))).table.to_pylist()
         settings = rows[0]['settings']
         value = json.loads(settings) if isinstance(settings, str) else settings
+        # The document no longer carries what the columns carry; the caller still
+        # gets the whole snapshot, so the two are put back together here.
+        value['raw'] = [json.loads(page) for page in rows[0]['pages'] or []]
+        seats = rows[0]['page_index'] or []
+        previous = rows[0]['previous'] or []
+        rebuild = []
+        for seat, digest in enumerate(rows[0]['digests'] or []):
+            entry = {'record_hash': digest,
+                     'raw_page': seats[seat] if seat < len(seats) else None}
+            if seat < len(previous) and previous[seat] is not None:
+                entry['previous_record_hash'] = previous[seat]
+            rebuild.append(entry)
+        value['incoming'] = rebuild
         self._evidence[version] = value
         return value
 
@@ -2260,12 +2314,32 @@ class Methods:
     def log(self, event: Mapping):
         if not isinstance(event, Mapping):
             raise TypeError("log event must be an object")
-        from protocol import TableDef
-        self.data.define(TableDef('collection_audit', {'id': 'VARCHAR', 'settings': 'JSON'}, ('id',)))
-        value = json.dumps(dict(event), ensure_ascii=False, sort_keys=True,
-                           separators=(',', ':'), allow_nan=False)
-        self.data.put_rows('collection_audit', [{'id': uuid4().hex, 'settings': value}],
-                           keys=('id',))
+        self.data.define(audit_table())
+        value = dict(event)
+        raw = value.get('raw') if isinstance(value.get('raw'), list) else []
+        incoming = value.get('incoming') if isinstance(value.get('incoming'), list) else []
+        # The page array is addressed by ``page_index``, so one fetched page can
+        # answer many records: 14 records over 2 pages is the normal shape, not
+        # one page per record.
+        # Only what was actually moved is removed. A ``raw`` that is not a page
+        # array belongs to a different document and stays where it is.
+        rest = {key: item for key, item in value.items()
+                if not (key == 'raw' and isinstance(item, list))
+                and not (key == 'incoming' and isinstance(item, list))}
+        row = {
+            'id': uuid4().hex,
+            'settings': json.dumps(rest, ensure_ascii=False, sort_keys=True,
+                                   separators=(',', ':'), allow_nan=False),
+            'collected_at': _audit_time(value.get('collected_at')),
+            'digests': [entry.get('record_hash') if isinstance(entry, Mapping) else None
+                        for entry in incoming],
+            'previous': [entry.get('previous_record_hash') if isinstance(entry, Mapping) else None
+                         for entry in incoming],
+            'page_index': [entry.get('raw_page') if isinstance(entry, Mapping)
+                           and type(entry.get('raw_page')) is int else None for entry in incoming],
+            'pages': [_audit_page(page) for page in raw],
+        }
+        self.data.put_rows('collection_audit', [row], keys=('id',))
         return dict(event)
 
 

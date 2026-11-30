@@ -60,7 +60,11 @@ class TableDef:
             raise ValueError("invalid table or column name")
         if self.storage not in ('table', 'parquet'):
             raise ValueError("storage must be 'table' or 'parquet'")
-        types = r"(?:VARCHAR|BOOLEAN|BIGINT|INTEGER|DOUBLE|FLOAT|DATE|TIMESTAMP|TIMESTAMPTZ|BLOB|JSON|DECIMAL\([1-9][0-9]?,[0-9]+\))"
+        # A list is a column type too. The engine has always accepted one; only
+        # this check was narrower than the storage layer, which passed the
+        # string straight through to CREATE TABLE.
+        types = (r"(?:VARCHAR|BOOLEAN|BIGINT|INTEGER|DOUBLE|FLOAT|DATE|TIMESTAMP|TIMESTAMPTZ"
+                 r"|BLOB|JSON|DECIMAL\([1-9][0-9]?,[0-9]+\))(?:\[\])?")
         if not all(isinstance(t, str) and re.fullmatch(types, t) for t in self.columns.values()):
             raise ValueError("unsupported column type")
         if (not self.keys or len(set(self.keys)) != len(self.keys)

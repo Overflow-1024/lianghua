@@ -707,6 +707,39 @@ class CollectionTests(unittest.TestCase):
             self.assertEqual(methods.record_evidence(head),
                              [{'page': 'head'}, {'page': 'middle-again'}, {'page': 'first'}])
 
+    def test_a_snapshot_keeps_its_pages_in_a_column_and_not_in_its_document(self):
+        """One fetched page answers many records, so it is stored once and named."""
+        from collect.methods import Methods, _sha256
+
+        with tempfile.TemporaryDirectory() as root:
+            methods = Methods(DataBus(DataStore(Path(root))), {})
+            first, second = {'code': 'A', 'value': 1}, {'code': 'B', 'value': 2}
+            methods.log({'snapshot_id': 'snap-1', 'collected_at': '2026-01-01T00:00:00+00:00',
+                         'request': {'codes': ['A', 'B']}, 'scope': {'dataset_id': 'fixture'},
+                         'incoming': [{'record_hash': _sha256(first), 'raw_page': 0},
+                                      {'record_hash': _sha256(second), 'raw_page': 0}],
+                         'raw': [{'page': 'one page, two records'}]})
+            row, = methods.data.scan(TableQuery('collection_audit')).table.to_pylist()
+            document = json.loads(row['settings'])
+            # What a snapshot is stays in the document; what it says does not.
+            self.assertNotIn('raw', document)
+            self.assertNotIn('incoming', document)
+            self.assertEqual(document['scope'], {'dataset_id': 'fixture'})
+            self.assertEqual([json.loads(page) for page in row['pages']],
+                             [{'page': 'one page, two records'}])
+            self.assertEqual(row['page_index'], [0, 0])
+            # A clock the sort can use, not a string it must compare.
+            self.assertEqual(row['collected_at'].isoformat(), '2026-01-01T00:00:00')
+
+            # The snapshot still leaves in the shape it arrived in.
+            rebuilt = methods.evidence('snap-1')
+            self.assertEqual(rebuilt['raw'], [{'page': 'one page, two records'}])
+            self.assertEqual([entry['record_hash'] for entry in rebuilt['incoming']],
+                             [_sha256(first), _sha256(second)])
+            self.assertEqual([entry['raw_page'] for entry in rebuilt['incoming']], [0, 0])
+            # Two records, one page: neither is billed for the other's copy.
+            self.assertEqual(methods.record_evidence(second), [{'page': 'one page, two records'}])
+
     def test_methods_publish_accepts_non_security_packets_and_source_id_is_authoritative(self):
         from collect.methods import Methods
 
@@ -1553,7 +1586,8 @@ class CollectionTests(unittest.TestCase):
             self.assertEqual(caught.exception.code, 'missing')
             events = bus.scan(TableQuery('collection_audit')).table.to_pylist()
             self.assertEqual(len(events), 1)
-            self.assertEqual(json.loads(events[0]['settings'])['raw'], packet['raw'])
+            # The pages are a column now, not a key of the snapshot document.
+            self.assertEqual([json.loads(page) for page in events[0]['pages']], packet['raw'])
 
     def test_financial_versions_reach_databus_without_rewriting_history(self):
         from collect.methods import EastmoneyFundamentals
@@ -1655,7 +1689,7 @@ class CollectionTests(unittest.TestCase):
                       'data_type': 'facts', 'storage_id': 'fundamentals', 'dataset_id': 'fixture'}
             self.assertEqual(methods.publish(source, packet)['records'], 2)
             audit = bus.scan(TableQuery('collection_audit')).table.to_pylist()
-            self.assertEqual(json.loads(audit[0]['settings'])['raw'], packet['raw'])
+            self.assertEqual([json.loads(page) for page in audit[0]['pages']], packet['raw'])
 
     def test_financial_latest_starts_at_the_oldest_security_watermark(self):
         from collect.methods import Methods
