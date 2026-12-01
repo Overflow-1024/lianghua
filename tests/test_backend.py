@@ -532,13 +532,14 @@ class ProtocolTests(unittest.TestCase):
                 modules = {row['key']: row for row in result.data['modules']}
                 self.assertEqual(list(modules), ['service', 'collection', 'research', 'radar'])
                 self.assertEqual(modules['service']['label'], '系统日志')
-                event, = modules['service']['events']
+                events = modules['service']['events']
+                event, = [item for item in events if item['label'] != '国家队雷达']
                 self.assertEqual(event, modules['collection']['events'][0])
                 self.assertEqual((event['job_id'], event['at'], event['data_as_of']),
                                  (job['job_id'], job['finished_at'], quote_at))
                 self.assertIn('从新浪采集 ETF 实时报价成功，处理 1 条', event['detail'])
                 self.assertEqual(modules['research']['level'], 'idle')
-                self.assertEqual(modules['radar']['summary'], '尚未扫描')
+                self.assertEqual(modules['radar']['summary'], '数据未入库，尚未扫描')
 
                 def broken_reader():
                     raise RuntimeError('data unavailable')
@@ -552,7 +553,7 @@ class ProtocolTests(unittest.TestCase):
                 self.assertEqual(modules['collection']['level'], 'error')
                 self.assertEqual(modules['service']['level'], 'error')
                 self.assertEqual(modules['research']['level'], 'idle')
-                self.assertEqual(modules['radar']['summary'], '尚未扫描')
+                self.assertEqual(modules['radar']['summary'], '数据未入库，尚未扫描')
             finally:
                 port.close()
 

@@ -6,7 +6,7 @@ import {useConsole} from './console';
 import type {ConsoleModule} from './console';
 import {DEFAULT_LIST, go} from '../app/router';
 import {errorMessage, number, text} from '../shared/format';
-import {Card, Notice, PageHead} from './ui';
+import {Card, Lamp, Notice, PageHead} from './ui';
 import {firstError} from './summary';
 
 const MARKET = '沪深';
@@ -39,18 +39,10 @@ function factValue(value: string | number | null): string {
   return text(value) ?? '—';
 }
 
-function Lamp({level, active, queued}: {
-  level: ConsoleModule['level']; active?: boolean; queued?: boolean;
-}) {
-  return <span className={`lamp ${level}${active ? ' active' : queued ? ' queued' : ''}`} aria-label={
-    level === 'ok' ? '正常' : level === 'warn' ? '注意' : level === 'error' ? '异常' : '空闲'
-  } />;
-}
-
 const DRILLDOWN: Record<string, () => void> = {
   collection: () => go({name: 'market'}),
   research: () => go({name: 'strategies', list: DEFAULT_LIST}),
-  radar: () => go({name: 'radar'}),
+  radar: () => go({name: 'radarTarget', target: 'daily'}),
 };
 
 /** One log feed for the whole console. Events are history, not card property. */

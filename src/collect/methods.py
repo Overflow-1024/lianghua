@@ -1148,6 +1148,8 @@ class Methods:
         return value
 
     def fetch(self, source: Mapping, request: Mapping) -> dict:
+        from .egress import check as egress_ready
+        egress_ready()
         method_id = source.get("method")
         handler = self.handlers.get(method_id, DEFAULT_METHODS.get(method_id))
         if handler is None:

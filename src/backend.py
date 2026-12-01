@@ -118,6 +118,9 @@ _OPERATIONS: tuple[OperationSpec, ...] = (
     OperationSpec("data.search", "read", "data-search", "data-search", "collection", "data"),
     OperationSpec("data.bars", "read", "kline", "kline", "series", "data"),
     OperationSpec("radar.scan", "read", "radar-scan", "radar-scan", "collection", "radar"),
+    OperationSpec("radar.flow", "read", "radar-flow", "radar-flow", "collection", "radar"),
+    OperationSpec("radar.intraday", "read", "radar-intraday", "radar-intraday", "collection", "radar"),
+    OperationSpec("radar.daily", "read", "radar-daily", "radar-daily", "collection", "radar"),
     OperationSpec("collection.start", "write", "start-fetch", "fetch-job", "operation", "sources"),
     OperationSpec("collection.current", "read", "fetch-job", "fetch-job", "resource", "sources"),
     OperationSpec("collection.stop", "write", "stop-fetch", "stop-fetch", "operation", "sources"),
@@ -998,7 +1001,7 @@ def build_backend(root: Path) -> Protocol:
     commands = CommandPort(project, backtests, data, console=(
         ("collection", "行情采集 · 数据源", "collection.automatic", sources_port.console),
         ("research", "策略研究 · 回测", "research.runs", backtests.console),
-        ("radar", "雷达", "radar.scan", radar.console),
+        ("radar", "国家队雷达", "radar.flow", radar.console),
     ))
     return Protocol(Modules(backtests, backtests, CollectionPort(sources_port), Views(data, sources), commands, radar))
 

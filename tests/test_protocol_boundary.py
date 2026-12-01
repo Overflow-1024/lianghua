@@ -252,7 +252,7 @@ class ProtocolBoundaryTests(unittest.TestCase):
         operations = export_operations()
         self.assertEqual(set(operations), {
             "backtest.strategies", "backtest.prepare", "backtest.run",
-            "backtest.submit", "backtest.job", "radar.scan",
+            "backtest.submit", "backtest.job", "radar.scan", "radar.flow",
             "cli.backtest", "cli.predict", "service.info", "collection.describe", "collection.inspect", "collection.run", "research.runs", "research.run", "research.benchmarks",
             "research.benchmark", "data.research_inputs", "collection.sources", "collection.sync",
             "collection.schedule", "collection.job", "collection.snapshot",

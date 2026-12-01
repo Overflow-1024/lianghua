@@ -21,6 +21,7 @@ export type Route =
   | {name: 'newRun'; module: string}
   | {name: 'run'; id: string}
   | {name: 'radar'}
+  | {name: 'radarTarget'; target: string}
   | {name: 'data'};
 
 export const LIST_PAGE = 20;
@@ -52,7 +53,10 @@ export function parse(hash: string): Route {
       page: Number.isFinite(page) && page >= 1 ? Math.floor(page) : 1,
     }};
   }
-  if (parts[0] === 'radar' || parts[0] === 'data') return {name: parts[0]};
+  if (parts[0] === 'radar') {
+    return parts[1] ? {name: 'radarTarget', target: decodeURIComponent(parts[1])} : {name: 'radar'};
+  }
+  if (parts[0] === 'data') return {name: 'data'};
   return {name: 'market'};
 }
 
@@ -75,8 +79,9 @@ export function href(route: Route): string {
     case 'strategy': return `#/strategies/${encodeURIComponent(route.key)}`;
     case 'newRun': return `#/runs/new${route.module ? '?module=' + encodeURIComponent(route.module) : ''}`;
     case 'run': return `#/runs/${encodeURIComponent(route.id)}`;
-    case 'radar':
-    case 'data': return `#/${route.name}`;
+    case 'radar': return '#/radar';
+    case 'radarTarget': return `#/radar/${encodeURIComponent(route.target)}`;
+    case 'data': return '#/data';
     default: return '#/market';
   }
 }

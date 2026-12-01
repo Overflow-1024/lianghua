@@ -26,7 +26,7 @@ const NAV: {id: string; label: string; icon: string; route: Route}[] = [
 // Every strategy screen still belongs to one section, so the sidebar can say
 // where you are even when the second level is a detail.
 const SECTION: Record<Route['name'], string> = {
-  market: 'market', radar: 'radar', data: 'data',
+  market: 'market', radar: 'radar', radarTarget: 'radar', data: 'data',
   strategies: 'strategies', strategy: 'strategies', newRun: 'strategies', run: 'strategies',
 };
 
@@ -68,6 +68,7 @@ export default function Workspace() {
         {route.name === 'newRun' && <RunView module={route.module} />}
         {route.name === 'run' && <Result runId={route.id} />}
         {route.name === 'radar' && <Radar />}
+        {route.name === 'radarTarget' && <Radar id={route.target} />}
         {route.name === 'data' && <Data />}
       </main>
     </div>

@@ -119,3 +119,50 @@ class FallbackTests(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class SourcePollBackoffTests(unittest.TestCase):
+    """A source-level poll must not become a one-minute retry loop."""
+
+    def test_wire_failure_backs_off_and_success_clears_the_streak(self):
+        import tempfile
+        from pathlib import Path
+        from collect.core import Collect, RETRY_BASE, RETRY_CAP
+        from collect.methods import Methods
+        from collect.sources import Sources
+        from market import build_data
+
+        with tempfile.TemporaryDirectory() as root:
+            bus = build_data(Path(root))
+            try:
+                sources = Sources(bus)
+                sources.register({'id': 'poll', 'name': 'Poll', 'method': 'fixture',
+                                  'frequency': 'snapshot', 'defaults': {}})
+                methods = Methods(bus)
+                collect = Collect(sources, methods)
+                try:
+                    calls = []
+
+                    def fail(*_):
+                        calls.append('fail')
+                        raise ConnectionRefusedError(61, 'Connection refused')
+
+                    methods.handlers['fixture'] = fail
+                    with patch('collect.core.time.time', return_value=1_700_000_000):
+                        first = collect.schedule('poll', {'enabled': True, 'interval_seconds': 60})
+                    collect._tick_source(first, 1_700_000_000 + 61)
+                    saved = collect._state('collection_schedules', 'poll')
+                    self.assertEqual(saved['failure_streak'], 1)
+                    self.assertGreaterEqual(saved['next_at'] - (1_700_000_000 + 61), RETRY_BASE)
+                    self.assertLessEqual(saved['next_at'] - (1_700_000_000 + 61), RETRY_CAP + 30)
+
+                    methods.handlers['fixture'] = lambda *_: {
+                        'records': [], 'raw': [], 'scope': {}}
+                    collect._tick_source(saved, saved['next_at'])
+                    after = collect._state('collection_schedules', 'poll')
+                    self.assertEqual(after['failure_streak'], 0)
+                    self.assertLessEqual(after['next_at'] - saved['next_at'], 61)
+                finally:
+                    collect.close()
+            finally:
+                bus.close()

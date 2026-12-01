@@ -27,7 +27,7 @@ OUTCOMES = ('succeeded', 'partial', 'failed', 'cancelled', 'interrupted')
 # undifferentiated retry as an anti-pattern for this exact reason.
 RETRYABLE = ('SSLError', 'SSL:', 'UNEXPECTED_EOF', 'Max retries', 'Timeout',
              'timed out', 'URLError', 'ConnectionError', 'ConnectionReset',
-             'RemoteDisconnected', '网络接收错误', 'Tunnel connection')
+             'ConnectionRefused', 'RemoteDisconnected', '网络接收错误', 'Tunnel connection')
 FACTUAL = ('no observations', 'not in the registered catalogue')
 RETRY_BASE, RETRY_CAP, RETRY_LIMIT = 300, 1800, 4
 # How often a fact table is reconciled when it has nothing outstanding. The
@@ -1569,7 +1569,22 @@ class Collect:
         except Exception as failure:
             error = f'{type(failure).__name__}: {failure}'
         interval = int(schedule.get("interval_seconds", 60))
-        delay = max(300, interval) if changes["blocked_reason"] else min(300, interval) if error else interval
+        # A source-level poll must not spin at its own interval on an outage.
+        # The ETF quote poll used to retry every 60 s through one dead proxy
+        # address; a whole screen of "采集失败" was the same single failure.
+        # A successful run clears the streak; a market fact ("nothing there")
+        # is an answer and keeps the normal cadence. Only wire or shared-egress
+        # failures escalate, with the same capped backoff market targets use.
+        wire = changes["blocked_reason"] or (error and retry_verdict(error) == 'retry')
+        if wire:
+            attempt = int(schedule.get('failure_streak', 0)) + 1
+            delay = max(interval, retry_delay(attempt) or RETRY_CAP)
+            changes['failure_streak'] = min(attempt, RETRY_LIMIT + 1)
+        else:
+            # A market fact or an unknown local error keeps the old cadence;
+            # only wire and shared-egress outages escalate.
+            delay = min(300, interval) if error else interval
+            changes['failure_streak'] = 0
         changes.update(error=error, next_at=now + int(time.monotonic() - started) + delay)
         with self._lock:
             if self._state('collection_schedules', source_id) == schedule:

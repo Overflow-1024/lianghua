@@ -18,6 +18,9 @@ const defs:Record<string,{input:object;mode?:'write';changes?:Operation['changes
  // chart never has to guess a window. Existing callers may still pass a range.
  'research.benchmark':{input:object({id:text,start:text,end:text},['id'])},
  'radar.scan':{input:object({q:text},[])},
+ 'radar.flow':{input:object({day:text,q:text,limit:{type:'integer',minimum:1,maximum:500},min_ratio:{type:'number',exclusiveMinimum:1},min_amount:{type:'number',minimum:0},min_breadth:{type:'integer',minimum:1}},[])},
+ 'radar.intraday':{input:object({day:text,codes:{type:'array',items:text}},[])},
+ 'radar.daily':{input:object({days:{type:'integer',minimum:1,maximum:120},min_ratio:{type:'number',exclusiveMinimum:1},min_amount:{type:'number',minimum:0},min_breadth:{type:'integer',minimum:1}},[])},
  'collection.sources':{input:object()},
  'collection.sync':{input:object({id:text,input:{type:'object'}}),mode:'write'},
  'collection.schedule':{input:object({id:text,enabled:boolean,interval_seconds:{type:'integer',minimum:30},input:{type:'object'}}),mode:'write'},

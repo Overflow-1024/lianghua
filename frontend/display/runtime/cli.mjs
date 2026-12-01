@@ -9092,6 +9092,8 @@ var defs = {
   // chart never has to guess a window. Existing callers may still pass a range.
   "research.benchmark": { input: object2({ id: text, start: text, end: text }, ["id"]) },
   "radar.scan": { input: object2({ q: text }, []) },
+  "radar.flow": { input: object2({ day: text, q: text, limit: { type: "integer", minimum: 1, maximum: 500 }, min_ratio: { type: "number", exclusiveMinimum: 1 }, min_amount: { type: "number", minimum: 0 }, min_breadth: { type: "integer", minimum: 1 } }, []) },
+  "radar.intraday": { input: object2({ day: text }, []) },
   "collection.sources": { input: object2() },
   "collection.sync": { input: object2({ id: text, input: { type: "object" } }), mode: "write" },
   "collection.schedule": { input: object2({ id: text, enabled: boolean, interval_seconds: { type: "integer", minimum: 30 }, input: { type: "object" } }), mode: "write" },

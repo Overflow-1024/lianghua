@@ -138,6 +138,15 @@ export function Notice({children, tone}: {children: ReactNode; tone?: 'error' | 
   return <div className={`notice${tone ? ' ' + tone : ''}`} role={tone === 'error' ? 'alert' : undefined}>{children}</div>;
 }
 
+/** Motion means work in flight, never health. An idle lamp stays still. */
+export function Lamp({level, active, queued}: {
+  level: 'ok' | 'warn' | 'error' | 'idle'; active?: boolean; queued?: boolean;
+}) {
+  return <span className={`lamp ${level}${active ? ' active' : queued ? ' queued' : ''}`}
+    aria-label={level === 'ok' ? '正常' : level === 'warn' ? '注意'
+      : level === 'error' ? '异常' : '空闲'} />;
+}
+
 export function Progress({value, total}: {value: number; total: number}) {
   const width = total > 0 ? Math.min(100, Math.max(0, (value / total) * 100)) : 0;
   return <div className="progress"><span style={{width: `${width}%`}} /></div>;
