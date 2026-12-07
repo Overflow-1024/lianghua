@@ -166,6 +166,29 @@ class DuckLakeAdapterTests(unittest.TestCase):
         self.assertEqual(after.provenance['market']['source_hashes']['lake:facts'],
                          self.data.evidence('lake:facts'))
 
+    def test_daily_filter_column_loads_from_bars_even_when_omitted_from_query_fields(self):
+        self.data.put_rows('st_bars', [
+            {'code': 'sh.600003', 'date': date(2020, 1, 2), 'close': 10.0, 'isST': 0.0},
+            {'code': 'sh.600004', 'date': date(2020, 1, 2), 'close': 10.0, 'isST': 1.0},
+            {'code': 'sh.600003', 'date': date(2020, 1, 3), 'close': 10.0, 'isST': 1.0},
+            {'code': 'sh.600004', 'date': date(2020, 1, 3), 'close': 10.0, 'isST': 0.0},
+        ], keys=('code', 'date'))
+        manifest = self.data.manifest('fixture')
+        manifest['inputs']['bars'] = 'lake:st_bars'
+        self.data.save_manifest('fixture', manifest)
+        self.entry['fields'] = {'isST': {'source': 'daily', 'column': 'isST', 'type': 'number'}}
+        self.register()
+        # Dataset frame only carries `close`, NOT `isST`; market filter must still resolve `isST` from bars.
+        req = self.query(filters=[{'field': 'isST', 'op': 'eq', 'value': 0}])
+        res = Adapter.market(self.data, req, self.dataset())
+        # Day 1 close: 600003 is non-ST (0), 600004 is ST (1). Day 1 open: no prior bar -> empty.
+        self.assertEqual(tuple(res.records[0].frame.fields), ('600003',))
+        self.assertEqual(res.records[0].opening_eligible, ())
+        # Day 2 close: 600004 is non-ST (0); Day 2 open sees Day 1 close -> 600003 only!
+        self.assertEqual(tuple(res.records[1].frame.fields), ('600004',))
+        self.assertEqual(res.records[1].opening_eligible, ('600003',))
+        self.assertIn('lake:st_bars', res.provenance['market']['source_hashes'])
+
 
 class DuckLakeViewsTests(unittest.TestCase):
     def setUp(self):

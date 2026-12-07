@@ -9093,7 +9093,9 @@ var defs = {
   "research.benchmark": { input: object2({ id: text, start: text, end: text }, ["id"]) },
   "radar.scan": { input: object2({ q: text }, []) },
   "radar.flow": { input: object2({ day: text, q: text, limit: { type: "integer", minimum: 1, maximum: 500 }, min_ratio: { type: "number", exclusiveMinimum: 1 }, min_amount: { type: "number", minimum: 0 }, min_breadth: { type: "integer", minimum: 1 } }, []) },
-  "radar.intraday": { input: object2({ day: text }, []) },
+  "radar.intraday": { input: object2({ day: text, codes: { type: "array", items: text } }, []) },
+  "radar.daily": { input: object2({ days: { type: "integer", minimum: 1, maximum: 120 }, min_ratio: { type: "number", exclusiveMinimum: 1 }, min_amount: { type: "number", minimum: 0 }, min_breadth: { type: "integer", minimum: 1 } }, []) },
+  "radar.vix": { input: object2() },
   "collection.sources": { input: object2() },
   "collection.sync": { input: object2({ id: text, input: { type: "object" } }), mode: "write" },
   "collection.schedule": { input: object2({ id: text, enabled: boolean, interval_seconds: { type: "integer", minimum: 30 }, input: { type: "object" } }), mode: "write" },
@@ -9134,6 +9136,10 @@ var defs = {
   "collection.repair_job": { input: object2() },
   "cli.backtest": { input: object2({ config: text }), mode: "write" },
   "cli.predict": { input: object2({ config: text, account: text }) },
+  "paper.report": { input: object2() },
+  // One replay exceeds the transport budget, so the day is advanced as a job
+  // and the page polls paper.report: a slow replay never decides a day.
+  "paper.advance": { input: object2({ config: text, end: text }, ["config"]), mode: "write" },
   "collection.describe": { input: object2() },
   "collection.inspect": { input: object2({ source_id: text, codes: { type: "array", items: text }, start: text, end: text, fields: { type: "array", items: text } }, ["source_id"]) },
   "collection.run": { input: { oneOf: [object2({ market: text, command: { enum: ["range", "latest", "check", "status"] }, data: { type: "array", items: text }, codes: { type: "array", items: text }, fields: { type: "array", items: text }, start: text, end: text, refresh: boolean }, ["market", "command"]), { type: "object", required: ["source_id"], properties: { source_id: text }, not: { required: ["market"] }, additionalProperties: true }] }, mode: "write" },

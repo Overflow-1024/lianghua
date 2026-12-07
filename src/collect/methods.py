@@ -14,7 +14,8 @@ import calendar
 import hashlib
 import signal
 import time
-from contextlib import contextmanager
+from contextlib import contextmanager, redirect_stdout
+from io import StringIO
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
 from copy import deepcopy
@@ -123,6 +124,12 @@ EVIDENCE_DEPTH = 64
 # column is only read when it is named, a document is read whole. What stays in
 # ``settings`` is what a snapshot *is*; ``digests`` / ``previous`` /
 # ``page_index`` / ``pages`` are what it *says*.
+#
+# Both tables are Parquet, not DuckDB rows: the log only ever grows, and a
+# native table of 30 MB list values grew the catalog to 27 GB and its WAL by
+# gigabytes per append. ``pages`` names page bodies by sha256; the body lives
+# once in ``collection_pages``, so a page fetched again costs nothing, and an
+# identical snapshot (``id`` is its content hash) is not written twice.
 AUDIT_COLUMNS = {
     'id': 'VARCHAR',
     'settings': 'JSON',
@@ -131,11 +138,45 @@ AUDIT_COLUMNS = {
     'previous': 'VARCHAR[]',
     'page_index': 'BIGINT[]',
     'pages': 'VARCHAR[]',
+    'snapshot_id': 'VARCHAR',
 }
 
 
 def audit_table() -> TableDef:
-    return TableDef('collection_audit', dict(AUDIT_COLUMNS), ('id',))
+    return TableDef('collection_audit', dict(AUDIT_COLUMNS), ('id',), storage='parquet')
+
+
+def page_table() -> TableDef:
+    return TableDef('collection_pages', {'sha256': 'VARCHAR', 'page': 'VARCHAR'}, ('sha256',),
+                    storage='parquet')
+
+
+def audit_rows(event: Mapping):
+    """One snapshot row and the page bodies it names, keyed by content."""
+    value = dict(event)
+    raw = value.get('raw') if isinstance(value.get('raw'), list) else []
+    incoming = value.get('incoming') if isinstance(value.get('incoming'), list) else []
+    # A ``raw`` that is not a page array belongs to the document and stays in it.
+    rest = {key: item for key, item in value.items()
+            if not (key in ('raw', 'incoming') and isinstance(item, list))}
+    bodies = [_audit_page(page) for page in raw]
+    keys = [None if body is None else hashlib.sha256(body.encode()).hexdigest() for body in bodies]
+    entries = [entry if isinstance(entry, Mapping) else {} for entry in incoming]
+    row = {
+        'settings': json.dumps(rest, ensure_ascii=False, sort_keys=True,
+                               separators=(',', ':'), allow_nan=False),
+        'digests': [entry.get('record_hash') for entry in entries],
+        'previous': [entry.get('previous_record_hash') for entry in entries],
+        'page_index': [entry.get('raw_page') if type(entry.get('raw_page')) is int else None
+                       for entry in entries],
+        'pages': keys,
+        'snapshot_id': value.get('snapshot_id') if isinstance(value.get('snapshot_id'), str) else None,
+    }
+    row['id'] = _sha256({**row, 'settings': {k: v for k, v in rest.items() if k != 'collected_at'}})
+    row['collected_at'] = _audit_time(value.get('collected_at'))
+    pages = list({key: {'sha256': key, 'page': body}
+                  for key, body in zip(keys, bodies) if body is not None}.values())
+    return row, pages
 
 
 def _audit_time(text):
@@ -654,12 +695,25 @@ def _validate_cache(request: Request, payload: dict) -> None:
         raise CacheIntegrityError(str(error)) from error
 
 
-def login_with_timeout(bs, timeout: int):
-    with _timeout(timeout):
-        login = bs.login()
-    if str(getattr(login, "error_code", "")) != "0":
-        raise ProviderError(f"login failed: {login.error_code} {login.error_msg}", str(login.error_code))
-    return login
+def baostock_login(provider, call=None):
+    """Log in once, without the SDK's unsolicited "login success!" line.
+
+    baostock prints on every login and logout and exposes no level switch, so
+    every job -- and every retry of a job -- repainted the log with text that
+    only restates what the caller already checks: the error code below, and
+    the raw response kept as evidence. The redirect is the whole fix.
+    """
+    with redirect_stdout(StringIO()):
+        response = (call or provider.login)()
+    if str(getattr(response, 'error_code', '')) != '0':
+        raise ProviderError(f'login failed: {getattr(response, "error_msg", "")}',
+                            str(getattr(response, 'error_code', '')))
+    return response
+
+
+def baostock_logout(provider):
+    with redirect_stdout(StringIO()):
+        provider.logout()
 
 
 BAR_URL = "https://push2his.eastmoney.com/api/qt/stock/kline/get"
@@ -971,22 +1025,6 @@ class SinaFactors:
         return fact
 
 
-def raw_response(request, timeout):
-    import baostock as bs
-    with _BAOSTOCK_LOCK:
-        login_with_timeout(bs, timeout)
-        try:
-            with _timeout(timeout):
-                response = bs.query_history_k_data_plus(
-                    request["code"], request["fields"], start_date=request["start_date"],
-                    end_date=request["end_date"], frequency="d", adjustflag="3")
-            fields, rows = _response_rows(response, timeout)
-            return {"error_code": response.error_code, "error_msg": response.error_msg,
-                    "fields": fields, "rows": rows}
-        finally:
-            bs.logout()
-
-
 class Methods:
     """Resolve a registered method, validate its packet, and publish it."""
 
@@ -999,6 +1037,7 @@ class Methods:
         self.handlers.setdefault('code_changes', self._collect_code_changes)
         self._evidence = {}
         self._calendar_cache = {}
+        self.data.define(page_table())
         self.data.define(audit_table())
         import requests
         self._http = requests.Session()
@@ -1200,6 +1239,38 @@ class Methods:
                     "sessions": sorted({day for item in sources for day in item["sessions"]}),
                     "coverage": _calendar_coverage([span for item in sources for span in item["coverage"]]),
                 }
+            bounds = result.pop("observed_bounds", None)
+            if isinstance(bounds, Mapping) and bounds and isinstance(result.get("calendar"), Mapping):
+                sessions = result["calendar"]["sessions"]
+                req_start, req_end = frozen_request.get("start"), frozen_request.get("end")
+                if req_start and req_end and sessions:
+                    traded_by_code = {}
+                    for row in result["records"]:
+                        if row.get("code") and row.get("date"):
+                            traded_by_code.setdefault(self._code_key(row["code"]), set()).add(row["date"])
+                    spans = []
+                    for raw_code, (first_d, last_d) in bounds.items():
+                        code = self._code_key(raw_code)
+                        lo, hi = max(req_start, first_d), min(req_end, last_d)
+                        if lo > hi:
+                            continue
+                        present = traded_by_code.get(code, ())
+                        run_start = run_end = None
+                        for day in sessions:
+                            if day < lo:
+                                continue
+                            if day > hi:
+                                break
+                            if day not in present:
+                                run_start = day if run_start is None else run_start
+                                run_end = day
+                            elif run_start is not None:
+                                spans.append({"code": code, "start": run_start, "end": run_end})
+                                run_start = run_end = None
+                        if run_start is not None:
+                            spans.append({"code": code, "start": run_start, "end": run_end})
+                    if spans:
+                        result["no_trade"] = spans
         validate_record = getattr(handler, 'validate_record', None)
         if validate_record is not None:
             try:
@@ -1414,7 +1485,7 @@ class Methods:
         except ValueError:
             return str(code)
 
-    def missing_days(self, source: Mapping, codes, *, start=None, end=None, fields=None):
+    def missing_days(self, source: Mapping, codes, *, start=None, end=None, fields=None, _exclude_table=None):
         """The sessions a daily source is known to lack, as one difference.
 
         ``(calendar x codes) - bars``, bounded by each security's listing
@@ -1507,8 +1578,11 @@ class Methods:
         lines += [')',
                   'SELECT w.code AS code, w.session AS session FROM wanted w',
                   'WHERE NOT EXISTS (SELECT 1 FROM have h '
-                  'WHERE h.code = w.code AND h.session = w.session)',
-                  'ORDER BY 1, 2']
+                  'WHERE h.code = w.code AND h.session = w.session)']
+        if _exclude_table:
+            lines.append(f'  AND NOT EXISTS (SELECT 1 FROM {self._sql_name(_exclude_table)} n '
+                         'WHERE n.code = w.code AND w.session BETWEEN n.start AND n.end)')
+        lines.append('ORDER BY 1, 2')
         with self.data.transaction(readonly=True):
             rows = self.data.scan(SQLQuery('\n'.join(lines), tuple(values))).table.to_pylist()
         missing, stored_days = {}, {}
@@ -1522,18 +1596,32 @@ class Methods:
     def pending_days(self, source, codes, **interval):
         """Exclude days with committed evidence that trading did not occur."""
         with self.data.transaction(readonly=True):
-            missing = self.missing_days(source, codes, **interval)
-            if not missing:
-                return missing
             dataset = source.get('dataset_id', source['id'])
+            bound_table = None
+            if dataset:
+                try:
+                    bound_table = self.data.source(dataset, 'no_trade')[5:]
+                except DataError as error:
+                    if error.code != 'missing':
+                        raise
+            missing = self.missing_days(source, codes, _exclude_table=bound_table, **interval)
+            if not missing or not dataset:
+                return missing
             try:
                 manifest = self.data.manifest(dataset)
             except DataError as error:
                 if error.code != 'missing':
                     raise
                 manifest = {}
+            doc_records = []
+            for item in manifest.get('files') or ():
+                reference = str(item.get('file', ''))
+                if reference.endswith('/no_trade.json'):
+                    doc_records.extend(self.data.object(reference).get('records') or ())
+            if not doc_records:
+                return missing
             confirmed = {}
-            for item in self.no_trade({**manifest, 'dataset_id': dataset}):
+            for item in doc_records:
                 confirmed.setdefault(self._code_key(item['code']), []).append((item['start'], item['end']))
             pending = {}
             for code, days in missing.items():
@@ -1633,7 +1721,14 @@ class Methods:
                 self._evidence.clear()
                 self._evidence[version] = event
         except Exception as error:
+            # The data is committed; the proof of where it came from is not.
+            # This used to be a warning and nothing else, so a run whose audit
+            # row never landed -- an Out of Memory on a batch large enough to
+            # carry its pages -- still reported "succeeded". A store that claims
+            # every row is traceable cannot call that success, so the failure
+            # travels back with the result and the job is marked partial.
             warnings.warn(f'published source evidence log failed: {error}', RuntimeWarning)
+            result['evidence_error'] = f'{type(error).__name__}: {error}'
         return result
 
     def _deliver(self, source, packet, *, dry_run):
@@ -1992,16 +2087,24 @@ class Methods:
         seat, snapshot = int(rows[0]['seat']), row[0]
         pages, index = snapshot['pages'] or [], snapshot['page_index'] or []
         place = index[seat - 1] if seat <= len(index) else None
-        raw = pages[place] if place is not None and 0 <= place < len(pages) else None
+        key = pages[place] if place is not None and 0 <= place < len(pages) else None
         previous = snapshot['previous'] or []
-        return {'raw': raw, 'previous': previous[seat - 1] if seat <= len(previous) else None}
+        return {'raw': self._pages([key]).get(key),
+                'previous': previous[seat - 1] if seat <= len(previous) else None}
+
+    def _pages(self, keys):
+        wanted = [key for key in keys if key is not None]
+        if not wanted:
+            return {}
+        return {row['sha256']: row['page'] for row in self.data.scan(SQLQuery(
+            'SELECT sha256, page FROM collection_pages WHERE list_contains(?, sha256)',
+            (wanted,))).table.to_pylist()}
 
     def evidence(self, version):
         if version in self._evidence:
             return self._evidence[version]
         found = self.data.scan(SQLQuery("""
-            SELECT id FROM collection_audit
-            WHERE json_extract_string(settings, '$.snapshot_id') = CAST(? AS VARCHAR)
+            SELECT id FROM collection_audit WHERE snapshot_id = CAST(? AS VARCHAR)
             ORDER BY collected_at DESC NULLS LAST, id DESC LIMIT 1
         """, (version,))).table.to_pylist()
         if not found:
@@ -2013,7 +2116,10 @@ class Methods:
         value = json.loads(settings) if isinstance(settings, str) else settings
         # The document no longer carries what the columns carry; the caller still
         # gets the whole snapshot, so the two are put back together here.
-        value['raw'] = [json.loads(page) for page in rows[0]['pages'] or []]
+        keys = rows[0]['pages'] or []
+        bodies = self._pages(keys)
+        value['raw'] = [json.loads(bodies[key]) if bodies.get(key) is not None else None
+                        for key in keys]
         seats = rows[0]['page_index'] or []
         previous = rows[0]['previous'] or []
         rebuild = []
@@ -2094,6 +2200,8 @@ class Methods:
         self._validate_canonical_daily(packet)
         incoming = list(self.daily_rows(packet).values())
         if not incoming:
+            if not dry_run and dataset_id and packet.get('no_trade'):
+                self._save_no_trade(dataset_id, packet['no_trade'])
             return {'incoming': 0, 'records': 0, 'failures': []} if dry_run else {'ref': None, 'records': 0, 'failures': []}
         if dry_run:
             return {'incoming': len(incoming), 'records': len(incoming), 'failures': []}
@@ -2120,6 +2228,8 @@ class Methods:
                             'daily source is append-only: replacing stored bars needs a compaction pass')
         with self.data.transaction():
             self.data.put_rows(name, incoming, keys=('code', 'date'), refresh=refresh, on_conflict='skip')
+            if dataset_id and packet.get('no_trade'):
+                self._save_no_trade(dataset_id, packet['no_trade'])
             if dataset_id and isinstance(calendar, Mapping):
                 incoming_calendar = _calendar_payload(calendar)
                 try:
@@ -2136,6 +2246,23 @@ class Methods:
                     self.data.save_calendar(dataset_id, merged_calendar)
         return {'ref': None, 'records': len(incoming), 'failures': [],
                 'data_as_of': max(row['date'] for row in incoming)}
+
+    def _save_no_trade(self, dataset_id: str, rows) -> None:
+        clean = [{'code': self._code_key(item['code']), 'start': str(item['start']), 'end': str(item['end'])}
+                 for item in rows if isinstance(item, Mapping)
+                 and item.get('code') and item.get('start') and item.get('end')]
+        if not clean:
+            return
+        unique = list({(r['code'], r['start'], r['end']): r for r in clean}.values())
+        try:
+            ref = self.data.source(dataset_id, 'no_trade')
+        except DataError as error:
+            if error.code != 'missing':
+                raise
+            self._source_table(dataset_id, 'no_trade', unique, ('code', 'start', 'end'),
+                               {'code': 'VARCHAR', 'start': 'VARCHAR', 'end': 'VARCHAR'}, updates=())
+        else:
+            self.data.put_rows(ref[5:], unique, keys=('code', 'start', 'end'), on_conflict='skip')
 
     @staticmethod
     def _merge_daily_row(old, new, key, *, refresh=False):
@@ -2316,32 +2443,11 @@ class Methods:
     def log(self, event: Mapping):
         if not isinstance(event, Mapping):
             raise TypeError("log event must be an object")
-        self.data.define(audit_table())
-        value = dict(event)
-        raw = value.get('raw') if isinstance(value.get('raw'), list) else []
-        incoming = value.get('incoming') if isinstance(value.get('incoming'), list) else []
-        # The page array is addressed by ``page_index``, so one fetched page can
-        # answer many records: 14 records over 2 pages is the normal shape, not
-        # one page per record.
-        # Only what was actually moved is removed. A ``raw`` that is not a page
-        # array belongs to a different document and stays where it is.
-        rest = {key: item for key, item in value.items()
-                if not (key == 'raw' and isinstance(item, list))
-                and not (key == 'incoming' and isinstance(item, list))}
-        row = {
-            'id': uuid4().hex,
-            'settings': json.dumps(rest, ensure_ascii=False, sort_keys=True,
-                                   separators=(',', ':'), allow_nan=False),
-            'collected_at': _audit_time(value.get('collected_at')),
-            'digests': [entry.get('record_hash') if isinstance(entry, Mapping) else None
-                        for entry in incoming],
-            'previous': [entry.get('previous_record_hash') if isinstance(entry, Mapping) else None
-                         for entry in incoming],
-            'page_index': [entry.get('raw_page') if isinstance(entry, Mapping)
-                           and type(entry.get('raw_page')) is int else None for entry in incoming],
-            'pages': [_audit_page(page) for page in raw],
-        }
-        self.data.put_rows('collection_audit', [row], keys=('id',))
+        row, pages = audit_rows(event)
+        with self.data.transaction():
+            if pages:
+                self.data.put_rows('collection_pages', pages, keys=('sha256',), on_conflict='skip')
+            self.data.put_rows('collection_audit', [row], keys=('id',), on_conflict='skip')
         return dict(event)
 
 
@@ -2446,10 +2552,13 @@ PROXY_TEXT = ('execution capability', 'proxy authentication')
 
 def source_block(error):
     """Classify failures shared by the whole source, even through adapter wrappers."""
+    from socket import gaierror
     from urllib.error import HTTPError
     from requests.exceptions import HTTPError as RequestsHTTPError, ProxyError
 
     while error is not None:
+        if isinstance(error, gaierror) or 'NameResolutionError' in str(error):
+            return 'dns_unavailable'
         if isinstance(error, PermissionError):
             return 'permission_denied'
         if isinstance(error, ProxyError) or any(text in str(error) for text in PROXY_TEXT):
@@ -2652,6 +2761,56 @@ class SinaQuotes:
                     'scope': {'codes': codes, 'frequency': 'provider quote snapshot'}}
         except Exception as error:
             raise CollectionError(str(error), raw) from error
+
+    @classmethod
+    def snapshot(cls, codes, *, transport=None) -> dict[str, dict]:
+        """Fetch live OHLC/price/volume snapshots in 60-code batches without persisting."""
+        from zoneinfo import ZoneInfo
+
+        normalized = list(dict.fromkeys(normalize_security_id(str(code)) for code in codes))
+        if not normalized:
+            return {}
+        if any(not re.fullmatch(r'(?:sh|sz)\.\d{6}', code) for code in normalized):
+            raise ValueError('quotes require exchange-qualified codes e.g. sh.600000')
+        fetch = cls.get if transport is None else transport
+        zone = ZoneInfo('Asia/Shanghai')
+        result: dict[str, dict] = {}
+        for offset in range(0, len(normalized), 60):
+            batch = {code.replace('.', ''): code for code in normalized[offset:offset + 60]}
+            text = fetch('https://hq.sinajs.cn/list=' + ','.join(batch))
+            for line in text.splitlines():
+                stripped = line.strip()
+                if not stripped:
+                    continue
+                match = cls.envelope.fullmatch(stripped)
+                if not match:
+                    raise ValueError('invalid Sina quote response format')
+                symbol, payload = match.groups()
+                code = batch.get(symbol)
+                if code is None or not payload:
+                    continue
+                values = payload.split(',')
+                if len(values) < 32 or not values[0].strip():
+                    continue
+                open_px, prev_px, price, high, low, amount = (
+                    float(values[i]) for i in (1, 2, 3, 4, 5, 9)
+                )
+                volume = int(values[8])
+                if any(not isfinite(v) or v < 0 for v in (open_px, prev_px, price, high, low, amount)) or volume < 0:
+                    continue
+                local = datetime.strptime(f'{values[30]} {values[31]}', '%Y-%m-%d %H:%M:%S')
+                stamp = local.replace(tzinfo=zone)
+                change_pct = ((price / prev_px) - 1.0) if (prev_px > 0 and price > 0) else None
+                result[code] = {
+                    'code': code, 'name': values[0].strip(),
+                    'open': open_px, 'previous_close': prev_px,
+                    'price': price if price > 0 else prev_px,
+                    'high': high, 'low': low, 'volume': volume, 'amount': amount,
+                    'change_pct': change_pct,
+                    'date': values[30], 'time': values[31],
+                    'data_at': stamp.isoformat(),
+                }
+        return result
 
 
 class EastmoneyFundamentals:
@@ -2928,7 +3087,20 @@ class BaostockDaily:
         return list(codes), frequency, adjustment, list(names)
 
     @staticmethod
-    def trade_calendar(bs, start: str, end: str, *, call=None):
+    def trade_calendar(bs, start: str, end: str, *, call=None, must_cover: str | None = None):
+        """Return the sessions in ``[start, end]`` and the range actually covered.
+
+        ``end`` is a lookahead, not a requirement: daily callers ask for a month
+        beyond the last bar so the final session has a successor. A provider
+        only publishes the schedule it has, so on the first day of a year the
+        lookahead crosses into a year the provider has not published yet and
+        the request comes back short. Requiring the lookahead to be there makes
+        every daily collection fail for the last month of every year, which is
+        what happened on 2026-12-01: ``end + 31d`` landed on 2027-01-02.
+        ``must_cover`` is the date the caller really needs. The tail beyond it is
+        a hint, so a short answer is accepted as long as it reaches ``must_cover``
+        and stays contiguous.
+        """
         try:
             start_day, end_day = date.fromisoformat(start), date.fromisoformat(end)
         except (TypeError, ValueError) as error:
@@ -2970,9 +3142,19 @@ class BaostockDaily:
         expected = [start_day + timedelta(days=offset)
                     for offset in range((end_day - start_day).days + 1)]
         if sorted(all_days) != expected:
-            raise ValueError("trade calendar response does not cover the full request")
+            horizon = max(all_days) if all_days else start_day
+            need = date.fromisoformat(must_cover) if must_cover else end_day
+            if horizon < need or not need <= end_day:
+                raise ValueError("trade calendar response does not cover the full request")
+            expected = [start_day + timedelta(days=offset)
+                        for offset in range((horizon - start_day).days + 1)]
+            if sorted(all_days) != expected:
+                raise ValueError("trade calendar response does not cover the full request")
+            end_day = horizon
         dates.sort()
-        return dates, {"provider": "baostock", "request": {
+        return dates, {"provider": "baostock",
+                       "coverage": {"start": start_day.isoformat(), "end": end_day.isoformat()},
+                       "request": {
             "start_date": start, "end_date": end,
         }, "response": {"fields": fields, "rows": rows,
                          "error_code": str(response.error_code)}}
@@ -2981,9 +3163,7 @@ class BaostockDaily:
         import baostock as bs
         codes, frequency, adjustment, names = self._validate_request(request)
         with _BAOSTOCK_LOCK:
-            login = self._call(bs.login)
-            if login.error_code != "0":
-                raise RuntimeError(f"login {login.error_code}: {login.error_msg}")
+            baostock_login(bs, lambda: self._call(bs.login))
             records, raw = [], []
             try:
                 calendar = {"sessions": [], "coverage": []}
@@ -2991,9 +3171,15 @@ class BaostockDaily:
                     calendar_end = request.get("calendar_end") or (date.fromisoformat(request['end']) + timedelta(days=31)).isoformat()
                     all_sessions, calendar_raw = self.trade_calendar(
                         bs, request["start"], calendar_end,
-                        call=lambda **kw: self._call(bs.query_trade_dates, **kw))
+                        call=lambda **kw: self._call(bs.query_trade_dates, **kw),
+                        must_cover=request["end"])
+                    # Coverage records what the provider actually answered, not
+                    # the lookahead that was asked for: the difference is the
+                    # unpublished tail, and claiming it would be a lie the
+                    # next coverage check would believe.
                     calendar = {"sessions": [day.isoformat() for day in all_sessions],
-                                "coverage": [{"start": request["start"], "end": calendar_end}]}
+                                "coverage": [{"start": request["start"],
+                                              "end": (calendar_raw.get("coverage") or {}).get("end", calendar_end)}]}
                     raw.append(calendar_raw)
                 for code in codes:
                     if code.split('.')[0] == 'bj':
@@ -3050,7 +3236,7 @@ class BaostockDaily:
             except Exception as error:
                 raise CollectionError(str(error), raw) from error
             finally:
-                bs.logout()
+                baostock_logout(bs)
         if len({(row["code"], row["date"], row.get("time")) for row in records}) != len(records):
             raise ValueError("duplicate bar keys")
         return {"records": records, "raw": raw,
@@ -3519,9 +3705,18 @@ class SinaDaily:
         return response.text
 
     @staticmethod
+    def _decoder():
+        js = getattr(SinaDaily, '_js', None)
+        if js is None:
+            from py_mini_racer import MiniRacer
+            from akshare.stock.cons import hk_js_decode
+            js = MiniRacer()
+            js.eval(hk_js_decode)
+            SinaDaily._js = js
+        return js
+
+    @staticmethod
     def decode(code, text):
-        from py_mini_racer import MiniRacer
-        from akshare.stock.cons import hk_js_decode
         code = normalize_security_id(code)
         match = re.match(r'\s*var\s+KLC_K2_' + re.escape(code.replace('.','')) + r'\s*=\s*', text)
         if match is None:
@@ -3529,9 +3724,13 @@ class SinaDaily:
         encoded, end = json.JSONDecoder().raw_decode(text[match.end():])
         if not isinstance(encoded,str) or not encoded or not re.fullmatch(r'\s*;\s*(?:/\*[\s\S]*\*/)?\s*',text[match.end()+end:]):
             raise ValueError('daily response format changed')
-        with _SINA_LOCK, MiniRacer() as js:
-            js.eval(hk_js_decode)
-            return js.call('d', encoded)
+        with _SINA_LOCK:
+            return SinaDaily._decoder().call('d', encoded)
+
+    @staticmethod
+    def _untraded(row):
+        return (row.get('volume') == 0 and row.get('amount') == 0
+                and all(row.get(name) == 0 for name in ('open', 'high', 'low')))
 
     @staticmethod
     def normalize(code, rows, request):
@@ -3547,6 +3746,8 @@ class SinaDaily:
             if value not in (day.isoformat(), day.isoformat()+'T00:00:00.000Z') or previous is not None and day <= previous:
                 raise ValueError('daily dates must be unique and increasing')
             previous = day
+            if SinaDaily._untraded(row):
+                continue
             if start <= day <= end:
                 result.append({'code': code, 'date': day.isoformat(),
                                **{field: row[field] for field in fields if row.get(field) is not None}})
@@ -3558,20 +3759,44 @@ class SinaDaily:
         if (request.get('frequency', 'd') not in {'d', 'daily'} or request.get('adjustment', '3') != '3'
                 or not fields or not fields <= set(self.fields) | {'tradestatus'}):
             raise ValueError('Sina daily supports only unadjusted daily fields')
-        records, raw = [], []
+        # 每只股票一次独立 GET，彼此无依赖，串行只是历史写法。并发度取 8：
+        # 再高新浪开始回 456/空响应，收益也不再增加（瓶颈转成同域连接数）。
+        records, raw, bounds = [], [], {}
         try:
-            for code in codes:
-                url = 'https://finance.sina.com.cn/realstock/company/' + code.replace('.', '') + '/hisdata_klc2/klc_kl.js'
-                text = self.transport(url)
-                raw.append({'provider': 'sina', 'url': url, 'response': text,
-                            'price_basis': 'raw', 'volume_unit': 'share', 'amount_unit': 'CNY'})
-                rows = self.normalize(code, self.decode(code, text), request)
-                records.extend({**row, 'raw_page': len(raw)-1} for row in rows)
+            raw = list(self._pages(codes))
+            for index, code in enumerate(codes):
+                decoded = self.decode(code, raw[index]['response'])
+                rows = self.normalize(code, decoded, request)
+                traded = [item['date'][:10] for item in decoded if not self._untraded(item)]
+                if traded:
+                    bounds[code] = (traded[0], traded[-1])
+                records.extend({**row, 'raw_page': index} for row in rows)
         except Exception as error:
-            raise CollectionError(str(error), raw) from error
+            raise CollectionError(str(error), [page for page in raw if isinstance(page, dict)]) from error
         return {'records': records, 'raw': raw, 'price_basis': 'raw', 'frequency': 'daily',
                 'scope': {'codes': codes, 'start': request['start'], 'end': request['end']},
-                'data_as_of': max((row['date'] for row in records), default=None)}
+                'data_as_of': max((row['date'] for row in records), default=None),
+                **({'observed_bounds': bounds} if bounds else {})}
+
+    WORKERS = 8
+
+    def _pages(self, codes):
+        """Fetch every code's page concurrently, yielded in request order."""
+        from concurrent.futures import ThreadPoolExecutor
+
+        def page(code):
+            url = 'https://finance.sina.com.cn/realstock/company/' + code.replace('.', '') + '/hisdata_klc2/klc_kl.js'
+            return {'provider': 'sina', 'url': url, 'response': self.transport(url),
+                    'price_basis': 'raw', 'volume_unit': 'share', 'amount_unit': 'CNY'}
+
+        workers = max(1, min(self.WORKERS, len(codes)))
+        if workers == 1:
+            for code in codes:
+                yield page(code)
+            return
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            # map 保序：第 n 个结果一定属于 codes[n]，raw_page 索引才对得上。
+            yield from pool.map(page, codes)
 
 
 class EastmoneyDaily:
@@ -3862,14 +4087,12 @@ class BaostockCalendar:
         import baostock as bs
         start, end = request['start'], request['end']
         with _BAOSTOCK_LOCK:
-            login = self.daily._call(bs.login)
-            if str(login.error_code) != '0':
-                raise ProviderError(f'login {login.error_code}: {login.error_msg}', str(login.error_code))
+            baostock_login(bs, lambda: self.daily._call(bs.login))
             try:
                 sessions, raw = self.daily.trade_calendar(
                     bs, start, end, call=lambda **kw: self.daily._call(bs.query_trade_dates, **kw))
             finally:
-                bs.logout()
+                baostock_logout(bs)
         known = set(sessions)
         first, last = date.fromisoformat(start), date.fromisoformat(end)
         records = [{'date': (first + timedelta(days=offset)).isoformat(),
@@ -3877,6 +4100,471 @@ class BaostockCalendar:
                    for offset in range((last - first).days + 1)]
         return {'records': records, 'raw': [raw], 'scope': {'start': start, 'end': end},
                 'data_as_of': end}
+
+
+class BaostockIndexMembers:
+    """Fetch point-in-time A-share index constituent history via BaoStock.
+
+    Uses BaoStock's official weekly constituent endpoints
+    (``query_hs300_stocks``, ``query_zz500_stocks``, ``query_sz50_stocks``) and
+    emits compact SCD Type 2 transition rows ``(index_id, code, effective,
+    known, included, code_name)`` directly compatible with ``Adapter.market``.
+    """
+
+    INDEX_QUERIES = {
+        "hs300": "query_hs300_stocks",
+        "zz500": "query_zz500_stocks",
+        "sz50": "query_sz50_stocks",
+    }
+    keys = ("index_id", "code", "effective", "known")
+    types = {
+        "index_id": "VARCHAR",
+        "code": "VARCHAR",
+        "code_name": "VARCHAR",
+        "effective": "VARCHAR",
+        "known": "VARCHAR",
+        "included": "BOOLEAN",
+    }
+
+    def __init__(self, config):
+        self.daily = BaostockDaily(config)
+
+    @staticmethod
+    def sample_dates(start: date, end: date, *, step_days: int = 7) -> list[date]:
+        if start > end:
+            raise ValueError("index member start date must not exceed end date")
+        if type(step_days) is not int or step_days < 1:
+            raise ValueError("step_days must be a positive integer")
+        dates = [start]
+        if step_days == 7:
+            # Align interior probes to Mondays (BaoStock's official update schedule).
+            days_to_monday = (7 - start.weekday()) % 7
+            cursor = start + timedelta(days=days_to_monday or 7)
+        else:
+            cursor = start + timedelta(days=step_days)
+        while cursor < end:
+            dates.append(cursor)
+            cursor += timedelta(days=step_days)
+        if dates[-1] != end:
+            dates.append(end)
+        return dates
+
+    @staticmethod
+    def transitions(index_id: str, snapshots, *, prior: Mapping[str, str] | None = None) -> list[dict]:
+        """Convert ordered ``(update_date, {code: code_name})`` snapshots to SCD Type 2 diffs."""
+        from zoneinfo import ZoneInfo
+
+        zone = ZoneInfo("Asia/Shanghai")
+        ordered = sorted(snapshots, key=lambda item: item[0])
+        records: list[dict] = []
+        active: dict[str, str] | None = None if prior is None else dict(prior)
+        for update_day, members in ordered:
+            eff_iso = update_day.isoformat()
+            known_iso = datetime(update_day.year, update_day.month, update_day.day, 8, 0, tzinfo=zone).isoformat()
+            if active is None:
+                for code in sorted(members):
+                    records.append({
+                        "index_id": index_id, "code": code, "code_name": members[code],
+                        "effective": eff_iso, "known": known_iso, "included": True,
+                    })
+            else:
+                for code in sorted(members.keys() - active.keys()):
+                    records.append({
+                        "index_id": index_id, "code": code, "code_name": members[code],
+                        "effective": eff_iso, "known": known_iso, "included": True,
+                    })
+                for code in sorted(active.keys() - members.keys()):
+                    records.append({
+                        "index_id": index_id, "code": code, "code_name": active[code],
+                        "effective": eff_iso, "known": known_iso, "included": False,
+                    })
+            active = dict(members)
+        return records
+
+    def collect(self, request):
+        import baostock as bs
+
+        indices = tuple(request.get("indices") or ("hs300", "zz500", "sz50"))
+        invalid = [idx for idx in indices if idx not in self.INDEX_QUERIES]
+        if invalid:
+            raise ValueError(f"unsupported baostock index: {invalid[0]}")
+        if request.get("dates"):
+            probes = sorted({date.fromisoformat(str(d)) for d in request["dates"]})
+            start_day, end_day = probes[0], probes[-1]
+        else:
+            start_day = date.fromisoformat(str(request["start"]))
+            end_day = date.fromisoformat(str(request["end"]))
+            probes = self.sample_dates(start_day, end_day, step_days=int(request.get("step_days", 7)))
+        raw, records = [], []
+        prior_by_index = request.get("prior") or {}
+        with _BAOSTOCK_LOCK:
+            baostock_login(bs, lambda: self.daily._call(bs.login))
+            try:
+                for index_id in indices:
+                    fn = getattr(bs, self.INDEX_QUERIES[index_id])
+                    by_update: dict[date, dict[str, str]] = {}
+                    for probe in probes:
+                        response = self.daily._call(fn, date=probe.isoformat())
+                        if str(getattr(response, "error_code", "")) != "0":
+                            raise RuntimeError(getattr(response, "error_msg", "baostock index query failed"))
+                        rows = []
+                        while response.next():
+                            rows.append(list(response.get_row_data()))
+                        fields = [str(f) for f in getattr(response, "fields", ())]
+                        raw.append({
+                            "provider": "baostock",
+                            "request": {"index": index_id, "date": probe.isoformat()},
+                            "response": {"fields": fields, "rows": rows, "error_code": str(response.error_code)},
+                        })
+                        if not rows:
+                            continue
+                        idx_date = fields.index("updateDate")
+                        idx_code = fields.index("code")
+                        idx_name = fields.index("code_name")
+                        page_updates: dict[date, dict[str, str]] = {}
+                        for row in rows:
+                            upd = date.fromisoformat(str(row[idx_date]))
+                            code = normalize_security_id(str(row[idx_code]))
+                            page_updates.setdefault(upd, {})[code] = str(row[idx_name] or "")
+                        for upd, members in page_updates.items():
+                            by_update[upd] = members
+                    if by_update:
+                        records.extend(self.transitions(
+                            index_id, by_update.items(), prior=prior_by_index.get(index_id)))
+            except CollectionError as error:
+                raise CollectionError(str(error), [*raw, *error.evidence]) from error
+            except Exception as error:
+                raise CollectionError(str(error), raw) from error
+            finally:
+                baostock_logout(bs)
+        latest = max((row["effective"] for row in records), default=end_day.isoformat())
+        return {
+            "records": records,
+            "raw": raw,
+            "scope": {"indices": list(indices), "start": start_day.isoformat(), "end": end_day.isoformat()},
+            "data_as_of": latest,
+        }
+
+
+_MEMBER_EXCHANGE_SUFFIX = {
+    "SH": "sh", "SS": "sh", "SSE": "sh", "XSHG": "sh",
+    "SZ": "sz", "SZSE": "sz", "XSHE": "sz",
+    "BJ": "bj", "BSE": "bj",
+}
+_INDEX_ID_ALIASES = {
+    "000852": "csi1000", "000852.sh": "csi1000", "000852.csi": "csi1000",
+    "sh.000852": "csi1000", "399852": "csi1000", "399852.sz": "csi1000",
+    "zz1000": "csi1000", "csi1000": "csi1000",
+    "000905": "zz500", "000905.sh": "zz500", "000905.csi": "zz500",
+    "sh.000905": "zz500", "zz500": "zz500", "csi500": "zz500",
+    "000300": "hs300", "000300.sh": "hs300", "000300.csi": "hs300",
+    "sh.000300": "hs300", "hs300": "hs300", "csi300": "hs300",
+    "000016": "sz50", "000016.sh": "sz50", "sh.000016": "sz50",
+    "sz50": "sz50", "sse50": "sz50",
+}
+_TUSHARE_INDEX_CODES = {
+    "csi1000": "000852.SH",
+    "zz500": "000905.SH",
+    "hs300": "000300.SH",
+    "sz50": "000016.SH",
+}
+
+
+def _normalize_member_code(raw) -> str:
+    """Normalize A-share constituent codes from Tushare/JoinQuant/RiceQuant/Wind/CSIndex."""
+    text = str(raw or "").strip()
+    if not text:
+        raise ValueError("member security code must be non-empty")
+    if "." in text:
+        left, right = text.split(".", 1)
+        left_s, right_s = left.strip(), right.strip()
+        upper_r = right_s.upper()
+        if upper_r in _MEMBER_EXCHANGE_SUFFIX and left_s.isdigit():
+            return normalize_security_id(f"{_MEMBER_EXCHANGE_SUFFIX[upper_r]}.{left_s.zfill(6)}")
+        return normalize_security_id(f"{left_s.lower()}.{right_s.zfill(6) if right_s.isdigit() else right_s}")
+    if len(text) >= 3 and text[:2].upper() in _MEMBER_EXCHANGE_SUFFIX and text[2:].isdigit():
+        return normalize_security_id(f"{_MEMBER_EXCHANGE_SUFFIX[text[:2].upper()]}.{text[2:].zfill(6)}")
+    if text.isdigit() and len(text) <= 6:
+        return normalize_security_id(text.zfill(6))
+    return normalize_security_id(text)
+
+
+def _normalize_index_id(raw) -> str:
+    text = str(raw or "").strip()
+    if not text:
+        raise ValueError("index_id must be non-empty")
+    return _INDEX_ID_ALIASES.get(text.lower(), text.lower())
+
+
+def _parse_member_date(raw) -> date:
+    if isinstance(raw, datetime):
+        return raw.date()
+    if isinstance(raw, date):
+        return raw
+    text = str(raw or "").strip()
+    if not text:
+        raise ValueError("member date must be non-empty")
+    if len(text) == 8 and text.isdigit():
+        return date(int(text[:4]), int(text[4:6]), int(text[6:8]))
+    head = text.split("T", 1)[0].split(" ", 1)[0].replace("/", "-")
+    return date.fromisoformat(head)
+
+
+def _member_known_iso(day: date, known_raw=None) -> str:
+    from zoneinfo import ZoneInfo
+
+    zone = ZoneInfo("Asia/Shanghai")
+    if known_raw is not None and str(known_raw).strip():
+        text = str(known_raw).strip()
+        if "T" in text or " " in text:
+            dt = datetime.fromisoformat(text.replace("Z", "+00:00"))
+            return (dt if dt.tzinfo is not None else dt.replace(tzinfo=zone)).isoformat()
+        kday = _parse_member_date(text)
+        return datetime(kday.year, kday.month, kday.day, 8, 0, tzinfo=zone).isoformat()
+    return datetime(day.year, day.month, day.day, 8, 0, tzinfo=zone).isoformat()
+
+
+def _pick_column(fieldnames: Mapping[str, str], candidates: tuple[str, ...]) -> str | None:
+    for name in candidates:
+        found = fieldnames.get(name.lower())
+        if found is not None:
+            return found
+    return None
+
+
+class IndexMembersImport:
+    """Import structured PIT index constituent history into ``cn_index_members``.
+
+    Supports:
+    - Local CSV/Parquet files in snapshot format (Tushare ``index_weight``,
+      Wind/Choice/JoinQuant/yfiua periodic snapshots), interval format
+      (``in_date``/``out_date``), or explicit SCD Type 2 events
+      (``effective``, ``code``, ``included``).
+    - Direct Tushare Pro HTTP ``index_weight`` pull (chunked in 90-day windows
+      to stay below Tushare's row cap, with zero third-party SDK dependency).
+    """
+
+    keys = BaostockIndexMembers.keys
+    types = BaostockIndexMembers.types
+
+    def __init__(self, config=None):
+        self.config = dict(config or {})
+
+    @staticmethod
+    def _read_table_rows(path: str) -> list[dict]:
+        lower = path.lower()
+        if lower.endswith((".parquet", ".pq")):
+            import pyarrow.parquet as pq
+            return pq.read_table(path).to_pylist()
+        import pyarrow.csv as pcsv
+        delim = "\t" if lower.endswith(".tsv") else ","
+        table = pcsv.read_csv(
+            path,
+            parse_options=pcsv.ParseOptions(delimiter=delim),
+            convert_options=pcsv.ConvertOptions(strings_can_be_null=True),
+        )
+        # Strip UTF-8 BOM if present on the first header column.
+        if table.column_names and table.column_names[0].startswith("\ufeff"):
+            table = table.rename_columns([table.column_names[0].lstrip("\ufeff"), *table.column_names[1:]])
+        return table.to_pylist()
+
+    @staticmethod
+    def _from_rows(
+        rows: list[Mapping],
+        *,
+        index_id: str | None = None,
+        prior: Mapping[str, Mapping[str, str]] | None = None,
+    ) -> tuple[list[dict], dict]:
+        if not rows:
+            raise ValueError("index members input contains no rows")
+        cols = {str(k).strip().lower(): k for k in rows[0].keys() if k is not None}
+        c_code = _pick_column(cols, ("con_code", "code", "symbol", "stock_code", "member_code", "成分券代码", "证券代码"))
+        if c_code is None:
+            raise ValueError("missing constituent code column (expected con_code/code/symbol)")
+        c_name = _pick_column(cols, ("code_name", "con_name", "name", "stock_name", "成分券名称", "证券简称"))
+        c_idx = _pick_column(cols, ("index_id", "index_code", "指数代码"))
+        c_known = _pick_column(cols, ("known", "ann_date", "announce_date", "公告日期"))
+        c_eff = _pick_column(cols, ("effective",))
+        c_inc = _pick_column(cols, ("included",))
+        c_in = _pick_column(cols, ("in_date", "entry_date", "start_date", "调入日期"))
+        c_out = _pick_column(cols, ("out_date", "exit_date", "end_date", "调出日期"))
+        c_date = _pick_column(cols, ("trade_date", "date", "updatedate", "effective_date", "end_date", "日期"))
+
+        default_index = _normalize_index_id(index_id) if index_id else None
+        records: list[dict] = []
+        prior_map = prior or {}
+
+        def _row_index(row: Mapping) -> str | None:
+            if c_idx is not None and str(row.get(c_idx) or "").strip():
+                idx = _normalize_index_id(row[c_idx])
+                if default_index is not None and idx != default_index:
+                    return None
+                return idx
+            if default_index is not None:
+                return default_index
+            raise ValueError("index_id is required when input has no index_id/index_code column")
+
+        if c_eff is not None and c_inc is not None:
+            fmt = "events"
+            for row in rows:
+                idx = _row_index(row)
+                if idx is None:
+                    continue
+                code = _normalize_member_code(row[c_code])
+                eff = _parse_member_date(row[c_eff])
+                raw_inc = row[c_inc]
+                inc = raw_inc if isinstance(raw_inc, bool) else str(raw_inc).strip().lower() in ("1", "true", "t", "yes", "y", "in")
+                records.append({
+                    "index_id": idx,
+                    "code": code,
+                    "code_name": str(row.get(c_name) or "").strip() if c_name else "",
+                    "effective": eff.isoformat(),
+                    "known": _member_known_iso(eff, row.get(c_known) if c_known else None),
+                    "included": inc,
+                })
+            audit = {"format": fmt, "transitions": len(records)}
+        elif c_in is not None:
+            fmt = "intervals"
+            for row in rows:
+                idx = _row_index(row)
+                if idx is None:
+                    continue
+                code = _normalize_member_code(row[c_code])
+                cname = str(row.get(c_name) or "").strip() if c_name else ""
+                in_day = _parse_member_date(row[c_in])
+                known_raw = row.get(c_known) if c_known else None
+                records.append({
+                    "index_id": idx, "code": code, "code_name": cname,
+                    "effective": in_day.isoformat(), "known": _member_known_iso(in_day, known_raw),
+                    "included": True,
+                })
+                if c_out is not None and row.get(c_out) is not None and str(row[c_out]).strip():
+                    out_text = str(row[c_out]).strip()
+                    if out_text.lower() not in ("nan", "none", "null", "--", "-"):
+                        out_day = _parse_member_date(out_text)
+                        if out_day.year < 2100:
+                            records.append({
+                                "index_id": idx, "code": code, "code_name": cname,
+                                "effective": out_day.isoformat(), "known": _member_known_iso(out_day),
+                                "included": False,
+                            })
+            records.sort(key=lambda r: (r["index_id"], r["effective"], r["code"], not r["included"]))
+            audit = {"format": fmt, "transitions": len(records)}
+        elif c_date is not None:
+            fmt = "snapshots"
+            by_index: dict[str, dict[date, dict[str, str]]] = {}
+            for row in rows:
+                idx = _row_index(row)
+                if idx is None:
+                    continue
+                day = _parse_member_date(row[c_date])
+                code = _normalize_member_code(row[c_code])
+                cname = str(row.get(c_name) or "").strip() if c_name else ""
+                by_index.setdefault(idx, {}).setdefault(day, {})[code] = cname
+            counts = [len(members) for snaps in by_index.values() for members in snaps.values()]
+            for idx, snaps in sorted(by_index.items()):
+                records.extend(BaostockIndexMembers.transitions(
+                    idx, snaps.items(), prior=prior_map.get(idx)))
+            audit = {
+                "format": fmt,
+                "snapshots": len(counts),
+                "min_members": min(counts) if counts else 0,
+                "max_members": max(counts) if counts else 0,
+                "transitions": len(records),
+            }
+        else:
+            raise ValueError("unrecognized index members schema (expected trade_date/date, in_date/out_date, or effective+included)")
+
+        if not records:
+            raise ValueError(f"no index member rows matched index_id={default_index!r}")
+
+        indices = sorted({r["index_id"] for r in records})
+        effs = [r["effective"] for r in records]
+        audit.update({
+            "indices": indices,
+            "start": min(effs) if effs else None,
+            "end": max(effs) if effs else None,
+        })
+        return records, audit
+
+    @staticmethod
+    def _fetch_tushare(request: Mapping, *, timeout: int = DEFAULT_TIMEOUT) -> tuple[list[dict], list[dict]]:
+        import os
+
+        token = str(request.get("token") or os.environ.get("TUSHARE_TOKEN") or "").strip()
+        if not token:
+            raise ValueError("Tushare token is required via request['token'] or TUSHARE_TOKEN")
+        index_id = _normalize_index_id(request.get("index_id") or "csi1000")
+        index_code = str(request.get("index_code") or _TUSHARE_INDEX_CODES.get(index_id) or "").strip()
+        if not index_code:
+            raise ValueError(f"index_code is required for Tushare index_id={index_id!r}")
+        start_day = _parse_member_date(request["start"])
+        end_day = _parse_member_date(request["end"])
+        if start_day > end_day:
+            raise ValueError("start date must not exceed end date")
+        endpoint = str(request.get("endpoint") or "https://api.tushare.pro")
+        chunk_days = max(1, int(request.get("chunk_days", 90)))
+        rows: list[dict] = []
+        raw: list[dict] = []
+        cursor = start_day
+        while cursor <= end_day:
+            chunk_end = min(end_day, cursor + timedelta(days=chunk_days - 1))
+            payload = {
+                "api_name": "index_weight",
+                "token": token,
+                "params": {
+                    "index_code": index_code,
+                    "start_date": cursor.strftime("%Y%m%d"),
+                    "end_date": chunk_end.strftime("%Y%m%d"),
+                },
+                "fields": "index_code,con_code,trade_date,weight",
+            }
+            req = URLRequest(
+                endpoint,
+                data=json.dumps(payload).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with urlopen(req, timeout=timeout) as resp:
+                body = json.loads(resp.read().decode("utf-8"))
+            if int(body.get("code", -1)) != 0:
+                raise RuntimeError(f"tushare index_weight error {body.get('code')}: {body.get('msg')}")
+            data = body.get("data") or {}
+            fields = list(data.get("fields") or ())
+            items = list(data.get("items") or ())
+            raw.append({
+                "provider": "tushare",
+                "request": {k: v for k, v in payload["params"].items()},
+                "rows": len(items),
+            })
+            for item in items:
+                rows.append(dict(zip(fields, item)))
+            cursor = chunk_end + timedelta(days=1)
+        return rows, raw
+
+    def collect(self, request: Mapping):
+        prior = request.get("prior") or {}
+        index_id = request.get("index_id")
+        if request.get("rows") is not None:
+            input_rows = list(request["rows"])
+            raw = [{"provider": "inline", "rows": len(input_rows)}]
+        elif request.get("path"):
+            path = str(request["path"])
+            input_rows = self._read_table_rows(path)
+            raw = [{"provider": "file", "path": path, "rows": len(input_rows)}]
+        elif str(request.get("provider") or "").lower() == "tushare":
+            timeout = int(request.get("timeout", self.config.get("params", {}).get("timeout", DEFAULT_TIMEOUT)))
+            input_rows, raw = self._fetch_tushare(request, timeout=timeout)
+            index_id = index_id or "csi1000"
+        else:
+            raise ValueError("index_members_import requires 'path', 'rows', or provider='tushare'")
+        records, audit = self._from_rows(input_rows, index_id=index_id, prior=prior)
+        return {
+            "records": records,
+            "raw": raw,
+            "scope": audit,
+            "data_as_of": audit.get("end"),
+        }
 
 
 DEFAULT_METHODS = {
@@ -3889,6 +4577,8 @@ DEFAULT_METHODS = {
     "daily": BaostockDaily,
     "eastmoney_daily": EastmoneyDaily,
     "baostock_calendar": BaostockCalendar,
+    "baostock_index_members": BaostockIndexMembers,
+    "index_members_import": IndexMembersImport,
     "sina_daily": SinaDaily,
     "fred_series": FredSeries,
     "announcements": CninfoAnnouncements,
@@ -3975,9 +4665,9 @@ def write_stock_basic(data, payload: dict):
     facts = normalize_facts(payload)
     validate_facts(facts, kind=facts["kind"], code=facts["code"],
                    start=facts["start"], end=facts["end"], year=facts["year"])
+    data.define(audit_table())
     data.put_rows('collection_audit', [{'id': uuid4().hex,
-        'settings': json.dumps(payload, ensure_ascii=False, sort_keys=True)}],
-        keys=('id',), types={'id': 'VARCHAR', 'settings': 'JSON'})
+        'settings': json.dumps(payload, ensure_ascii=False, sort_keys=True)}], keys=('id',))
     return data.save_fact(facts)
 
 

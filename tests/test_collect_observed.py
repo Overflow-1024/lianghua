@@ -11,6 +11,13 @@ from market import build_data
 from protocol import DataError, Filter, TableQuery
 from tests.history_fixture import make_snapshot
 
+
+def stored_pages(bus, row):
+    """The page bodies an audit row names, in its order."""
+    bodies = {item['sha256']: item['page']
+              for item in bus.scan(TableQuery('collection_pages')).table.to_pylist()}
+    return [json.loads(bodies[key]) for key in row['pages']]
+
 class ObservedTests(unittest.TestCase):
     def test_record_conflicts_keep_other_codes_and_rollback_all_rejected_code_rows(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -104,8 +111,13 @@ class ObservedTests(unittest.TestCase):
             self.assertFalse(m.daily_coverage('fixture',('sh.600999',),date(2020,1,31),date(2020,2,3),('close',))['complete'])
             rows = bus.scan(TableQuery('collection_audit')).table.to_pylist()
             events = [json.loads(row['settings']) for row in rows]
-            self.assertEqual([event['raw'] for event in events], [packet['raw']])
-            self.assertEqual(events[0]['incoming'], [])
+            # The fetched pages are stored as their own column now, so the
+            # settings JSON no longer carries ``raw``; and an empty incoming
+            # list leaves every per-record evidence column empty.
+            self.assertEqual(stored_pages(bus, rows[0]), packet['raw'])
+            self.assertEqual(rows[0]['digests'], [])
+            self.assertNotIn('raw', events[0])
+            self.assertNotIn('incoming', events[0])
 
     def test_bad_identity_date_value_and_duplicate_are_rejected_before_publish(self):
         good={'code':'sh.600003','date':'2020-01-31','close':12.}

@@ -46,7 +46,7 @@
   -webkit-backdrop-filter: blur(20px) saturate(180%);
   border-bottom: 1px solid rgba(0, 0, 0, .06);
 }
-.apple .brand { display: flex; align-items: center; gap: 10px; font-size: 16px; font-weight: 650; letter-spacing: -.03em; white-space: nowrap; }
+.apple .brand { display: flex; align-items: center; gap: 10px; font-size: 16px; font-weight: 650; letter-spacing: -.03em; white-space: nowrap; color: inherit; text-decoration: none; }
 .apple .brand-mark { width: 22px; height: 22px; border-radius: 7px; background: linear-gradient(145deg, #1d1d1f, #48484e); position: relative; flex: none; }
 .apple .brand-mark::after { content: ""; position: absolute; inset: 6px; border-radius: 2px; border: 1.5px solid rgba(255,255,255,.9); border-bottom: 0; border-right: 0; transform: rotate(0deg); }
 .apple .topmeta { display: flex; align-items: center; gap: 10px; font-size: 12px; color: var(--muted); white-space: nowrap; }
@@ -185,6 +185,26 @@
 .apple .chart { width: 100%; height: 260px; }
 .apple .chart.tall { height: 340px; }
 .apple .chart.short { height: 150px; }
+
+/* Sparkline / trend: crosshair, highlighted point and value bubble are one
+   reading unit. All colours follow the theme so light and dark both work. */
+.apple .trend { position: relative; color: var(--accent); }
+.apple .trend svg { overflow: visible; }
+.apple .trend .trend-guide { stroke: var(--faint); stroke-width: 1; stroke-dasharray: 2 5; opacity: .35; }
+.apple .trend .trend-cross { stroke: var(--faint); stroke-width: 1; stroke-dasharray: 3 3; opacity: .75; }
+.apple .trend .trend-peak { fill: var(--accent); }
+.apple .trend .trend-dot { fill: var(--surface); stroke: var(--accent); stroke-width: 2; }
+.apple .trend .trend-axis { fill: var(--muted); font-size: 11px; }
+.apple .trend-lg { margin: 4px 0 2px; }
+.apple .trend-tip {
+  position: absolute; top: 0; z-index: 3; display: flex; flex-direction: column; gap: 1px;
+  pointer-events: none; white-space: nowrap; padding: 6px 9px; border-radius: 8px;
+  background: var(--surface); border: 1px solid var(--border); box-shadow: var(--shadow);
+  font-size: 12px; line-height: 1.35; transform-origin: top;
+}
+.apple .trend-tip time { color: var(--muted); font-size: 11px; }
+.apple .trend-tip b { color: var(--fg); font-size: 15px; }
+.apple .trend-tip-flag { color: var(--up); font-size: 11px; }
 .apple .chip-list { display: flex; flex-wrap: wrap; gap: 7px; }
 .apple .chip { border: 1px solid var(--border); background: var(--surface); border-radius: 8px; padding: 5px 10px; font-size: 12px; }
 .apple .chip[aria-pressed="true"] { border-color: var(--accent); color: var(--accent); background: var(--accent-soft); }
@@ -381,4 +401,477 @@
   .task-track>span,.task-track.indeterminate>span{animation:none}
   .task-track.indeterminate>span{opacity:.35}
   .module-fact .num{animation:none;background:var(--accent-soft)}
+}
+
+/* ---- Paper trading cockpit: viewport-locked work surface ----
+   Never grows infinitely with orders, positions, or trading history.
+   Every variable-length list scrolls inside its own bounded pane. */
+.apple .btn:active:not(:disabled),
+.apple .segmented button:active:not(:disabled) {
+  transform: scale(0.97);
+  transition: transform 90ms ease-out;
+}
+.content.paper-page {
+  height: calc(100vh - 56px);
+  height: calc(100dvh - 56px);
+  display: flex;
+  flex-direction: column;
+  padding: 16px 26px 16px;
+  overflow: hidden;
+}
+.paper-shell {
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 auto;
+  min-height: 0;
+  gap: 12px;
+}
+.paper-shell > .pagehead {
+  flex: 0 0 auto;
+  margin-bottom: 0;
+}
+.paper-shell > .pagehead h1 {
+  font-size: 25px;
+}
+.paper-shell > .pagehead .eyebrow {
+  margin-bottom: 4px;
+}
+.paper-shell > .pagehead .sub {
+  margin-top: 4px;
+}
+.paper-shell > .notice {
+  margin-top: 0;
+  flex: 0 0 auto;
+}
+.paper-job-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 12px;
+  color: var(--muted);
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  padding: 4px 11px;
+}
+.paper-kpis {
+  flex: 0 0 auto;
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 12px;
+}
+.apple .card.paper-kpi {
+  padding: 12px 15px;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+.paper-kpi-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-height: 21px;
+}
+.paper-kpi-label {
+  font-size: 12px;
+  color: var(--muted);
+  font-weight: 550;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.paper-kpi-val {
+  font-size: 24px;
+  line-height: 1.1;
+  font-weight: 650;
+  letter-spacing: -0.03em;
+  color: var(--fg);
+}
+.paper-kpi-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  font-size: 11px;
+  color: var(--faint);
+  min-width: 0;
+}
+.paper-bar {
+  width: 56px;
+  height: 4px;
+  border-radius: 999px;
+  background: #ececf0;
+  overflow: hidden;
+  flex: none;
+}
+.paper-bar > span {
+  display: block;
+  height: 100%;
+  border-radius: 999px;
+  background: var(--accent);
+}
+
+.paper-grid {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: grid;
+  grid-template-columns: minmax(0, 1.38fr) minmax(350px, 0.92fr);
+  gap: 12px;
+  align-items: stretch;
+}
+.paper-left {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-height: 0;
+  min-width: 0;
+}
+.apple .card.paper-chart-card {
+  flex: 1 1 0;
+  min-height: 195px;
+  padding: 14px 18px 12px;
+  display: flex;
+  flex-direction: column;
+}
+.apple .card.paper-chart-card .cardhead {
+  margin-bottom: 6px;
+  flex: 0 0 auto;
+}
+.paper-chart-body {
+  flex: 1 1 auto;
+  min-height: 0;
+  position: relative;
+}
+.apple .card.paper-blotter-card {
+  flex: 1.05 1 0;
+  min-height: 205px;
+  display: flex;
+  flex-direction: column;
+}
+.apple .card.paper-blotter-card .cardhead,
+.apple .card.paper-log-card .cardhead {
+  padding: 12px 16px 11px;
+  margin-bottom: 0;
+  border-bottom: 1px solid var(--border);
+  flex: 0 0 auto;
+}
+.apple .card.paper-blotter-card .cardhead {
+  flex-wrap: nowrap;
+}
+.apple .card.paper-blotter-card .cardhead > .inline {
+  flex-wrap: nowrap;
+  min-width: 0;
+}
+.apple .input.paper-search {
+  width: 112px;
+  flex: 0 0 112px;
+  min-height: 28px;
+  padding: 4px 9px;
+  font-size: 12px;
+  border-radius: 8px;
+}
+.paper-scroll {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  overflow-x: auto;
+  overscroll-behavior: contain;
+  scrollbar-gutter: stable;
+}
+.apple table.tbl.paper-tbl th {
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  padding: 9px 14px;
+  background: rgba(250, 250, 252, 0.86);
+  backdrop-filter: blur(12px) saturate(160%);
+  -webkit-backdrop-filter: blur(12px) saturate(160%);
+}
+.apple table.tbl.paper-tbl td {
+  padding: 8px 14px;
+  font-size: 12.5px;
+}
+
+.apple .card.paper-log-card {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  min-height: 0;
+}
+.paper-log-body {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
+  overscroll-behavior: contain;
+  scrollbar-gutter: stable;
+  padding: 12px 14px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.paper-log-entry {
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: var(--surface-2);
+  padding: 11px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.paper-log-entry.is-pending {
+  background: linear-gradient(180deg, #f5f9ff, #ffffff);
+  border-color: rgba(0, 113, 227, 0.24);
+}
+.paper-log-entry.is-live {
+  background: linear-gradient(180deg, #f1fbf5, #ffffff);
+  border-color: rgba(22, 135, 93, 0.28);
+}
+.apple table.tbl.paper-tbl tr.paper-live-row td {
+  background: #f6fcf8;
+}
+.paper-log-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.paper-log-title {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 12px;
+  min-width: 0;
+}
+.paper-log-day {
+  font-weight: 650;
+  color: var(--fg);
+}
+.paper-log-session {
+  color: var(--muted);
+  font-size: 12px;
+}
+.paper-log-time {
+  color: var(--faint);
+  font-size: 11px;
+}
+.paper-log-eq {
+  display: flex;
+  align-items: baseline;
+  gap: 7px;
+  font-size: 12px;
+  font-weight: 600;
+}
+.paper-log-pct {
+  font-size: 11px;
+  color: var(--muted);
+}
+.paper-log-items {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+.paper-log-line {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  flex-wrap: wrap;
+  font-size: 12px;
+  line-height: 1.4;
+}
+.paper-sym {
+  font-weight: 600;
+  color: var(--fg);
+}
+.paper-reason {
+  font-size: 11px;
+  margin-left: auto;
+}
+.paper-log-empty {
+  font-size: 12px;
+  color: var(--faint);
+  padding: 2px 0;
+}
+.paper-log-more {
+  align-self: flex-start;
+  margin-top: 2px;
+}
+.paper-log-exec {
+  border-top: 1px dashed var(--border);
+  padding-top: 8px;
+}
+.paper-log-exec > .paper-log-entry {
+  border: 0;
+  background: transparent;
+  padding: 0;
+}
+.paper-log-sub {
+  border-top: 1px dashed var(--border);
+  padding-top: 7px;
+  font-size: 12px;
+}
+.paper-log-sub > summary {
+  list-style: none;
+  cursor: pointer;
+  color: var(--muted);
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.paper-log-sub > summary::-webkit-details-marker { display: none; }
+.paper-log-sub > summary::before {
+  content: "›";
+  font-size: 14px;
+  line-height: 1;
+  color: var(--faint);
+  display: inline-block;
+  transition: transform 0.16s ease;
+}
+.paper-log-sub[open] > summary::before { transform: rotate(90deg); }
+.paper-log-sub > summary:hover { color: var(--fg); }
+.paper-log-sub .paper-log-exec {
+  border-top: 0;
+  padding-top: 8px;
+}
+.paper-load-more {
+  display: flex;
+  justify-content: center;
+  padding: 10px 0 4px;
+}
+
+@media (max-width: 1240px) {
+  .paper-grid { grid-template-columns: minmax(0, 1.2fr) minmax(320px, 0.95fr); }
+  .paper-kpi-val { font-size: 21px; }
+}
+@media (max-width: 1100px) {
+  .content.paper-page { height: auto; display: block; padding: 20px 18px 40px; overflow: visible; }
+  .paper-kpis { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .paper-grid { grid-template-columns: 1fr; align-items: start; }
+  .apple .card.paper-blotter-card .cardhead,
+  .apple .card.paper-blotter-card .cardhead > .inline { flex-wrap: wrap; }
+  .paper-chart-body { height: 280px; }
+  .paper-blotter-card .paper-scroll { max-height: 320px; }
+  .paper-log-card { height: auto; }
+  .paper-log-body { max-height: 440px; }
+}
+@media (max-width: 720px) {
+  .paper-kpis { grid-template-columns: 1fr; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .apple .btn:active:not(:disabled),
+  .apple .segmented button:active:not(:disabled) { transform: none; }
+  .paper-log-sub > summary::before { transition: none; }
+}
+@media (prefers-reduced-transparency: reduce) {
+  .apple table.tbl.paper-tbl th {
+    background: var(--surface-2);
+    backdrop-filter: none;
+    -webkit-backdrop-filter: none;
+  }
+}
+
+/* ---- Radar overview: compact, three-across ----
+   Two targets sit in a three-slot grid so another target can join the row
+   without reflowing it. The verdict remains one card: the three criteria are
+   evidence inside it, never three independent radars. Long method notes fold
+   away, so the card shows a verdict at a glance and keeps the detail one click
+   (or one disclosure) away. */
+.apple .radar-cards {
+  display: grid;
+  /* Content-driven columns: min() caps the track so a narrow pane can't
+     overflow. auto-fill keeps the empty third slot instead of stretching two
+     cards to half the row — that slot is reserved for the next radar target. */
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 24rem), 1fr));
+  gap: 12px;
+  align-items: stretch;
+}
+.apple .radar-cards > .card {
+  position: relative; /* containing block for the stretched title link */
+  min-width: 0;
+  padding: 14px 16px 12px;
+  border-radius: 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+}
+.apple .radar-cards > .card:hover { box-shadow: 0 2px 4px rgba(0,0,0,.04), 0 12px 28px rgba(0,0,0,.05); }
+.apple .radar-cards > .card:has(.card-link:focus-visible) { outline: 2px solid var(--accent); outline-offset: 2px; }
+/* One real link on the title, stretched over the card by ::after. This keeps
+   native keyboard, modifier-click and screen-reader behaviour; the disclosure
+   below is raised so it stays independently clickable. */
+.apple .radar-cards .card-link { color: inherit; text-decoration: none; }
+.apple .radar-cards .card-link::after { content: ""; position: absolute; inset: 0; z-index: 1; }
+.apple .radar-cards .radar-note { position: relative; z-index: 2; }
+.apple .radar-cards .cardhead {
+  margin: 0;
+  gap: 8px;
+  flex-wrap: nowrap;
+  min-width: 0;
+}
+.apple .radar-cards .cardhead h2 {
+  font-size: 14px;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.apple .radar-cards .cardhead .hint { font-size: 10px; white-space: nowrap; }
+.apple .radar-cards .module-summary {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.45;
+  align-items: flex-start;
+}
+.apple .radar-cards .module-summary .lamp { flex: none; margin-top: 4px; }
+.apple .radar-cards .module-summary span { min-width: 0; overflow-wrap: anywhere; }
+.apple .radar-cards .module-facts {
+  grid-template-columns: 1fr;
+  gap: 5px;
+  margin: 0;
+}
+.apple .radar-cards .module-fact { font-size: 11px; }
+.apple .radar-note {
+  margin-top: auto;
+  padding-top: 8px;
+  border-top: 1px solid var(--border);
+  font-size: 11px;
+  line-height: 1.55;
+  color: var(--muted);
+}
+.apple .radar-note > summary {
+  list-style: none;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  width: fit-content;
+  color: var(--faint);
+}
+.apple .radar-note > summary::-webkit-details-marker { display: none; }
+.apple .radar-note > summary::before {
+  content: "›";
+  font-size: 14px;
+  line-height: 1;
+  display: inline-block;
+  transition: transform .16s ease;
+}
+.apple .radar-note[open] > summary::before { transform: rotate(90deg); }
+.apple .radar-note > summary:hover { color: var(--accent); }
+.apple .radar-note > p { margin-top: 6px; }
+.apple .radar-vix-line { display: flex; align-items: center; gap: 10px; min-width: 0; }
+.apple .radar-vix-num {
+  font-size: 26px;
+  line-height: 1;
+  font-weight: 650;
+  letter-spacing: -.04em;
+  font-variant-numeric: tabular-nums;
+}
+.apple .radar-vix-delta { flex: none; font-size: 11px; }
+.apple .radar-vix-delta .muted { font-size: 10px; }
+.apple .radar-vix-spark { flex: 1 1 0; min-width: 36px; }
+.apple .radar-vix-spark .trend { min-width: 0; }
+@media (prefers-reduced-motion: reduce) {
+  .apple .radar-note > summary::before { transition: none; }
 }

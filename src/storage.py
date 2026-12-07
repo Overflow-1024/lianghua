@@ -102,7 +102,7 @@ class DataStore:
             self.parquet.mkdir(parents=True, exist_ok=True)
             self._lock = threading.RLock()
             self._local = threading.local()
-            self._cursors = []
+            self._cursors = weakref.WeakSet()
             self._schema_lock = threading.RLock()
             self._schema_epoch = 0
             self._pid = os.getpid()
@@ -131,6 +131,7 @@ class DataStore:
                 connection.close()
                 raise DataError('storage_busy' if 'lock' in str(error).lower() else 'storage_failed', str(error)) from error
             self._connection = connection
+            self._seed = connection.cursor()
             self._ready = True
             try:
                 self._reconcile()
@@ -176,17 +177,16 @@ class DataStore:
         connection.execute(f'SET temp_directory={literal(str(spill))}')
 
     def close(self):
-        with self._lock:
+        with self._lock, self._guard:
             self._check()
-            with self._guard:
-                cursors, self._cursors = list(self._cursors), []
-            for connection in cursors:
+            self._ready = False
+            for connection in list(self._cursors):
                 try:
                     connection.close()
                 except duckdb.Error:
                     pass
+            self._seed.close()
             self._connection.close()
-            self._ready = False
             self._owners.pop((self._pid, str(self.project)), None)
 
     def _check(self):
@@ -206,9 +206,10 @@ class DataStore:
         connection = getattr(self._local, 'connection', None)
         if connection is None:
             with self._guard:
-                connection = self._local.connection = self._connection.cursor()
+                self._check()
+                connection = self._local.connection = self._seed.cursor()
                 connection.execute('USE lake.main')
-                self._cursors.append(connection)
+                self._cursors.add(connection)
         return connection
 
     def _query_connection(self):
@@ -322,35 +323,76 @@ class DataStore:
                                  + self._view(name, columns))
 
     def _reconcile(self):
-        """Trust the manifest, not the directory: verify and repair at open."""
+        """Repair the file set at open; leave the audit to ``verify``.
+
+        Opening must be cheap. Every process that opens this store -- the
+        service, a collector, a backtest -- used to read every Parquet part and
+        group every logical key, which on eighteen million bars is minutes of
+        startup spent re-proving what the commit that wrote them already
+        proved, and it ran while holding the write lock.
+
+        What open does need is repair: a commit that died between COPY and
+        COMMIT leaves a file no manifest claims, and a manifest entry whose
+        file vanished makes every later read fail in a place that cannot
+        explain itself. Both are visible from the manifest alone, so both stay.
+        ``verify`` is the audit, on demand, when provenance is what is wanted.
+        """
         connection = self._connection
         for name, text in connection.execute(
                 'SELECT name, definition FROM lake.main._tables').fetchall():
             definition = self._decode(text)
             if definition['storage'] != 'parquet':
                 continue
-            rows = connection.execute('SELECT path, row_count FROM lake.main._files '
+            rows = connection.execute('SELECT path FROM lake.main._files '
                                       'WHERE table_name=? ORDER BY path', [name]).fetchall()
-            for path, expected in rows:
+            for (path,) in rows:
                 if not Path(path).exists():
                     raise DataError('data_corrupt', f'{name}: manifest file is missing: {path}')
-                actual = connection.execute('SELECT count(*) FROM read_parquet(?)',
-                                            [path]).fetchone()[0]
-                if actual != expected:
-                    raise DataError('data_corrupt',
-                                    f'{name}: {path} holds {actual} rows, manifest says {expected}')
-            claimed = {str(Path(path)) for path, _ in rows}
+            claimed = {str(Path(path)) for (path,) in rows}
             folder = self.parquet / name
             if folder.exists():
                 for stray in folder.glob('*.parquet'):
                     if str(stray) not in claimed:
                         stray.unlink()
             self._render(name, definition['columns'])
+
+    def verify(self, name=None):
+        """Audit every part's row count and every table's logical keys.
+
+        This is the check ``_reconcile`` used to run while opening. It reads
+        whole tables, so it is a command and not a side effect: ``tools/verify``
+        calls it before a backfill is trusted, or after a disk scare.
+        Returns the number of parts checked.
+        """
+        connection = self._query_connection()
+        names = [name] if name is not None else [
+            row[0] for row in connection.execute('SELECT name FROM lake.main._tables').fetchall()]
+        checked = 0
+        for table_name in names:
+            definition = self._schema(table_name)
+            if definition['storage'] != 'parquet':
+                continue
+            rows = connection.execute('SELECT path, row_count FROM lake.main._files '
+                                      'WHERE table_name=? ORDER BY path', [table_name]).fetchall()
+            for path, expected in rows:
+                if not Path(path).exists():
+                    raise DataError('data_corrupt',
+                                    f'{table_name}: manifest file is missing: {path}')
+                actual = connection.execute('SELECT count(*) FROM read_parquet(?)',
+                                            [path]).fetchone()[0]
+                if actual != expected:
+                    raise DataError('data_corrupt',
+                                    f'{table_name}: {path} holds {actual} rows, '
+                                    f'manifest says {expected}')
+                checked += 1
             keys = ', '.join(map(quote, definition['keys']))
             duplicate = connection.execute(
-                f'SELECT 1 FROM {self._physical(name)} GROUP BY {keys} HAVING count(*)>1 LIMIT 1').fetchone()
+                f'SELECT 1 FROM {self._physical(table_name)} GROUP BY {keys} '
+                'HAVING count(*)>1 LIMIT 1').fetchone()
             if duplicate:
-                raise DataError('data_corrupt', f'{name}: duplicate logical keys on disk')
+                raise DataError('data_corrupt',
+                                f'{table_name}: duplicate logical keys on disk')
+        return checked
 
     # -- staged writes -----------------------------------------------------
 
@@ -775,22 +817,70 @@ class DataStore:
                     connection.unregister('_batch')
             return TableResult(emptied, 'lake:' + value.name, rows)
 
-    def compact(self, name):
-        """Rewrite a table's Parquet files as one, after appends made many.
+    COMPACT_FILES = 8
+    # Parts at or above this size are finished. Merging only the small ones is
+    # the bin-packing rule Delta/Iceberg use: rewriting the whole table every
+    # few commits made an append-only log cost O(n) per append.
+    COMPACT_BYTES = 128 << 20
 
-        One commit writes one file, which is what keeps a batch write cheap --
-        the cost just moves to every later read. 5,169 securities arriving 25
-        at a time left 1,776 files of ~9,500 rows each, and every scan had to
-        open all of them. ``_replace`` already stages the whole table and drops
-        the stale files at commit, so compaction is that one call.
+    def compact(self, name):
+        """Merge a table's small Parquet parts into one; leave full parts alone.
+
+        One commit writes one file, which keeps a batch write cheap -- the cost
+        moves to every later read (5,169 securities arriving 25 at a time left
+        1,776 files). Rows are copied as they are, so keys, values and the
+        manifest's row count are unchanged; only the file set shrinks.
         """
         with self.transaction():
-            files = self._connection.execute(
-                'SELECT count(*) FROM lake.main._files WHERE table_name = ?', [name]).fetchone()[0]
-            if files <= 1:
+            connection = self._connection
+            # Smallest first, up to one full part: the output is never bigger
+            # than a finished part, so a merge never holds the table in memory.
+            small, total = [], 0
+            for path, size in connection.execute(
+                    'SELECT path, size_bytes FROM lake.main._files WHERE table_name = ? '
+                    'AND size_bytes < ? ORDER BY size_bytes, path',
+                    [name, self.COMPACT_BYTES]).fetchall():
+                if len(small) > 1 and total + size > self.COMPACT_BYTES:
+                    break
+                small.append(Path(path))
+                total += size
+            if len(small) <= 1:
                 return 0
-            self._replace(name)
-        return files
+            columns = self._schema(name)['columns']
+            projection = ', '.join(f'CAST({quote(c)} AS {t}) AS {quote(c)}' for c, t in columns)
+            path = self.parquet / name / ('part-' + uuid4().hex + '.parquet')
+            connection.execute(
+                f'COPY (SELECT {projection} FROM read_parquet([{", ".join(map(literal, small))}],'
+                f' union_by_name=true)) TO {literal(path)} (FORMAT PARQUET, COMPRESSION ZSTD)')
+            self._local.written.append(path)
+            count = connection.execute('SELECT count(*) FROM read_parquet(?)', [str(path)]).fetchone()[0]
+            connection.execute('DELETE FROM lake.main._files WHERE table_name = ? '
+                               'AND list_contains(?, path)', [name, list(map(str, small))])
+            connection.execute('INSERT INTO lake.main._files VALUES (?, ?, ?, ?, ?, ?)',
+                               [name, str(path), count, path.stat().st_size, file_digest(path),
+                                datetime.now(timezone.utc).isoformat()])
+            self._local.removed.extend(small)
+            self._render(name, columns)
+        return len(small)
+
+    def compact_bulk(self, threshold=None):
+        """Merge the bulk tables whose small parts outnumber ``threshold``.
+
+        Safe to call at the end of every job: the rewrite is paid once per
+        ``threshold`` commits and never touches a finished part. Returns the
+        ``{table: parts merged}`` that it actually rewrote.
+        """
+        limit = self.COMPACT_FILES if threshold is None else threshold
+        parts = self._query_connection().execute(
+            'SELECT table_name FROM lake.main._files WHERE size_bytes < ? '
+            'GROUP BY table_name HAVING count(*) > ?',
+            [self.COMPACT_BYTES, max(1, limit)]).fetchall()
+        merged = {}
+        for (name,) in parts:
+            count = self.compact(name)
+            if count:
+                merged[name] = count
+        return merged
 
 
     def delete(self, query: TableQuery):

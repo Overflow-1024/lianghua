@@ -44,6 +44,7 @@ class RetryVerdictTests(unittest.TestCase):
         self.assertEqual(
             source_block(BrokerProtocolError('execution capability 已过期')),
             'proxy_unavailable')
+        self.assertEqual(source_block(RuntimeError('upstream NameResolutionError')), 'dns_unavailable')
         self.assertIsNone(source_block(ValueError('one notice is required')))
 
     def test_unknown_failures_are_not_pretended_to_be_network_errors(self):

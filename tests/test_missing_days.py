@@ -154,7 +154,10 @@ class MissingDaysTests(unittest.TestCase):
                              ('TEST', '2025-01-08', '2025-01-08'))
             audit = self.data.scan(TableQuery('collection_audit')).table.to_pylist()
             self.assertTrue(audit)
-            self.assertTrue(all('incoming' in json.loads(row['settings']) for row in audit))
+            # ``incoming`` is its own set of columns now (digests / previous /
+            # page_index), so it must not linger inside the settings JSON.
+            self.assertTrue(all('incoming' not in json.loads(row['settings']) for row in audit))
+            self.assertTrue(all('page_index' in row for row in audit))
             self.assertEqual(calls, [(['sh.600000'], '2025-01-03', '2025-01-08')] * 2)
             self.assertEqual(self.data.table('lake:fx_bars').num_rows, 10)
         finally:
@@ -240,6 +243,22 @@ class LatestRequestTests(unittest.TestCase):
         self.collect._run({'id': 'daily'}, {'codes': ['sh.600000']},
                           missing={'sh.600000': ['2025-01-03', '2025-01-07']})
         self.assertEqual(self.fetched, [(['sh.600000'], '2025-01-03', '2025-01-07')])
+
+    def test_sparse_gap_keeps_evidence_but_only_publishes_missing_dates(self):
+        methods = self.collect.methods
+        dates = ['2025-01-03', '2025-01-06', '2025-01-07']
+        methods.fetch = lambda source, request: {
+            'records': [{'date': day, 'raw_page': 0} for day in dates],
+            'raw': ['page'], 'scope': {}, 'request': request}
+        seen = []
+        def publish(source, packet):
+            seen.append((packet['records'], packet['raw']))
+            return {'ref': None, 'records': len(packet['records']), 'failures': []}
+        methods.publish = publish
+        job = self.collect._run({'id': 'daily'}, {'codes': ['sh.600000']},
+                                missing={'sh.600000': dates[::2]})
+        self.assertEqual(job['records'], 2)
+        self.assertEqual(seen, [([{'date': day, 'raw_page': 0} for day in dates[::2]], ['page'])])
 
     def test_an_empty_difference_makes_no_request_at_all(self):
         job = self.collect._run({'id': 'daily'}, {'codes': ['sh.600000']}, missing={})

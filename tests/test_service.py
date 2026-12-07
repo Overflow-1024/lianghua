@@ -1,5 +1,6 @@
 import asyncio
 import json
+import os
 import plistlib
 import subprocess
 import sys
@@ -108,30 +109,48 @@ class ServiceTests(unittest.TestCase):
             self.assertTrue(config['RunAtLoad'])
             self.assertTrue(config['KeepAlive'])
 
-    def test_ensure_reuses_a_port_that_is_already_answered(self):
-        with patch('dev.port_open', return_value=True), patch('dev.subprocess.Popen') as popen:
+    def test_ensure_reuses_a_port_only_when_it_passes_the_serving_predicate(self):
+        # A socket accept is not a health check. The launcher used to adopt
+        # whatever answered on 8000 and print "复用现有进程", so a backend whose
+        # supervisor had died looked healthy until the first request failed.
+        ready = lambda host, port, root: (True, 'pid=1')
+        with patch('dev.probe', return_value=(dev.SERVING, 'pid=1')), \
+                patch('dev.subprocess.Popen') as popen:
             processes = []
-            dev.ensure('127.0.0.1', 8000, ['whatever'], Path('.'), processes)
+            self.assertFalse(dev.ensure(dev.BACKEND, ['whatever'], Path('.'), processes, ready))
         popen.assert_not_called()
         self.assertEqual(processes, [])
 
+    def test_ensure_refuses_a_port_held_by_something_that_does_not_serve(self):
+        ready = lambda host, port, root: (False, '/healthz 无有效响应（0）')
+        with patch('dev.probe', return_value=(dev.IMPOSTOR, '/healthz 无有效响应（0）')), \
+                patch('dev.owner', return_value=('46839', 'node /elsewhere/server.js')), \
+                patch('dev.subprocess.Popen') as popen:
+            with self.assertRaisesRegex(RuntimeError, '46839'):
+                dev.ensure(dev.BACKEND, ['whatever'], Path('.'), [], ready)
+        popen.assert_not_called()
+
     def test_ensure_starts_a_command_when_the_port_is_free(self):
-        with patch('dev.port_open', side_effect=[False, True]), \
+        ready = lambda host, port, root: (True, 'pid=1')
+        with patch('dev.probe', return_value=(dev.FREE, '端口空闲')), \
                 patch('dev.wait_for_port') as wait, patch('dev.subprocess.Popen') as popen:
             processes = []
-            dev.ensure('127.0.0.1', 8000, ['python', '-m', 'uvicorn'], Path('/proj'), processes)
+            dev.ensure(dev.BACKEND, ['python', '-m', 'uvicorn'], Path('/proj'), processes, ready)
         self.assertEqual(popen.call_args.args[0], ['python', '-m', 'uvicorn'])
         self.assertEqual(popen.call_args.kwargs['cwd'], Path('/proj'))
         self.assertTrue(popen.call_args.kwargs['start_new_session'])
-        wait.assert_called_once_with(popen.return_value, '127.0.0.1', 8000)
+        # The wait is a readiness wait, not a socket wait: the command has to
+        # answer as the service before the launcher calls it started.
+        self.assertEqual(wait.call_args.args, (popen.return_value, '127.0.0.1', 8000, ready))
         self.assertEqual(processes, [popen.return_value])
 
     def test_ensure_starts_nothing_when_the_process_dies_is_reported_by_wait(self):
-        with patch('dev.port_open', return_value=False), \
+        with patch('dev.probe', return_value=(dev.FREE, '端口空闲')), \
                 patch('dev.wait_for_port', side_effect=RuntimeError('退出码 3')), \
                 patch('dev.subprocess.Popen') as popen:
             with self.assertRaisesRegex(RuntimeError, '退出码 3'):
-                dev.ensure('127.0.0.1', 8000, ['whatever'], Path('.'), [])
+                dev.ensure(dev.BACKEND, ['whatever'], Path('.'), [],
+                           lambda host, port, root: (True, ''))
         popen.assert_called_once()
 
     def test_catalog_probe_names_the_process_that_holds_it(self):
@@ -173,6 +192,44 @@ class ServiceTests(unittest.TestCase):
                 patch('dev.describe', return_value='uv run migrate_store.py'):
             with self.assertRaisesRegex(RuntimeError, '46839'):
                 dev.require_catalog(Path('data/catalog.duckdb'))
+
+    def _get(self, app, path: str, host: str | None = '127.0.0.1:8000'):
+        sent = []
+
+        async def receive():
+            return {'type': 'http.request', 'body': b'', 'more_body': False}
+
+        async def send(message):
+            sent.append(message)
+
+        headers = [(b'host', host.encode())] if host else []
+        scope = {'type': 'http', 'asgi': {'version': '3.0'}, 'method': 'GET',
+            'path': path, 'raw_path': path.encode(), 'query_string': b'',
+            'headers': headers, 'scheme': 'http', 'server': ('test', 80),
+            'client': ('test', 1), 'root_path': ''}
+        asyncio.run(app(scope, receive, send))
+        status = next(row['status'] for row in sent if row['type'] == 'http.response.start')
+        payload = b''.join(row.get('body', b'') for row in sent
+                           if row['type'] == 'http.response.body')
+        return status, payload
+
+    def test_healthz_names_the_process_that_owns_the_port(self):
+        # A launcher cannot tell a serving backend from a corpse by connecting to
+        # the port, so the process has to say who it is: pid, which catalog it
+        # holds, and which supervisor started it.
+        app = create_app(Backend())
+        status, payload = self._get(app, '/healthz')
+        self.assertEqual(status, 200)
+        value = json.loads(payload)
+        self.assertEqual(value['service'], 'lianghua-backend')
+        self.assertEqual(value['pid'], os.getpid())
+        self.assertTrue(value['catalog'].endswith('data/catalog.duckdb'))
+        self.assertIn('started_by', value)
+
+    def test_healthz_keeps_the_loopback_host_rule(self):
+        app = create_app(Backend())
+        status, _payload = self._get(app, '/healthz', host=None)
+        self.assertEqual(status, 403)
 
     def _post(self, app, body: bytes, host: str | None = '127.0.0.1:8000',
               origin: str | None = None, content_type: str = 'application/json'):

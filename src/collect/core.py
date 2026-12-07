@@ -84,7 +84,7 @@ LEASE_SECONDS = 300
 STALL_SECONDS = 120
 JOB_SUMMARY = {'running': '进行中', 'awaiting_publish': '等待入库', 'succeeded': '成功',
                'partial': '部分完成', 'failed': '失败', 'cancelled': '已取消', 'interrupted': '已中断'}
-BLOCK_SUMMARY = {'permission_denied': '数据源访问权限不可用', 'proxy_unavailable': '数据源代理不可用',
+BLOCK_SUMMARY = {'dns_unavailable': '数据源域名解析失败', 'permission_denied': '数据源访问权限不可用', 'proxy_unavailable': '数据源代理不可用',
                  'source_busy': '同来源任务仍在运行', 'waiting_for_dependency': '等待前置任务'}
 
 
@@ -220,16 +220,13 @@ class Collect:
             progress = (live.get('progress') if live is not None else None) or job.get('progress') or {}
             # A task with no measurable units is still a current task: total=0
             # is the indeterminate state, not a reason to hide the work.
-            # ``records`` is the rows actually written so far, accumulated per
-            # batch at publish time. It is the honest evidence that a gap is
-            # closing: ``coverage_pending`` is only settled once, when the whole
-            # market run ends, so it stays frozen while a backfill is in flight.
             # Identifiers are for machines; display names are for people. The
             # registry already carries the Chinese name, so show it and keep
             # the raw id nearby for diagnosis. Fall back when unregistered.
             source = sources.get(job['source_id'], {})
             name = source.get('name') or job['source_id']
             tasks.append({'label': name, 'id': job['source_id'],
+                          'phase': (live or job).get('phase'),
                           'done': progress.get('done', 0),
                           'total': progress.get('total', 0), 'at': progress.get('at'),
                           'records': live.get('records', 0) if live is not None else 0})
@@ -260,8 +257,6 @@ class Collect:
         blocked = [(plan['market'], task['source_id'], reason)
                    for plan in enabled for target, task in plan['targets'].items()
                    if (reason := self._target_block(plan, target, now, running, busy))]
-        schedule_failed = ((bool(enabled) and not scheduler) or scheduler_error is not None
-                           or any(plan.get('error') for plan in plans))
         next_at = min((plan['next_at'] for plan in enabled if plan.get('next_at') is not None),
                       default=None)
         latest = max((plan for plan in plans if plan.get('last_run_at')),
@@ -270,8 +265,12 @@ class Collect:
         # reading in `tasks`; publishing it here would date an unfinished fact.
         events = [self._job_event(job, sources.get(job['source_id'], {}), markets.get(job['market']))
                   for job in jobs if job['status'] == FINISHED]
-        source_error = any(item.get('enabled') and item.get('kind') != 'market' and item.get('error')
-                           for item in schedules)
+        errors = [str(error) for error in (
+            scheduler_error, *(plan.get('error') for plan in plans),
+            *(item.get('error') for item in schedules
+              if item.get('enabled') and item.get('kind') != 'market')) if error]
+        if enabled and not scheduler:
+            errors.append('调度器已停止')
         # Facts keep one type discipline: numbers are counts, instants are text.
         # The plan stores next_at as epoch seconds; sending it raw makes the UI
         # render a million-digit count instead of a time.
@@ -284,6 +283,8 @@ class Collect:
             {'label': '最近结果', 'value': JOB_SUMMARY.get(latest.get('last_outcome'), '暂无')},
             {'label': '正在采集', 'value': f'{active} 个任务'},
         ]
+        if errors:
+            facts.append({'label': '异常原因', 'value': '；'.join(dict.fromkeys(errors))})
         if queued:
             facts.append({'label': '排队等待', 'value': f'{queued} 个任务'})
         if pending:
@@ -307,7 +308,7 @@ class Collect:
         # one subsystem, so splitting them into two cards only duplicated a lamp.
         return [{
             'key': 'collection', 'label': '行情采集 · 数据源',
-            'level': ('error' if schedule_failed or source_error
+            'level': ('error' if errors
                       else 'warn' if stalled else 'ok' if enabled else 'idle'),
             'summary': (('自动续采已开启' if enabled else '自动续采未开启')
                         + f' · {len(sources)} 个数据源' if markets else '未登记市场'),
@@ -503,6 +504,9 @@ class Collect:
             result['calendar'] = {
                 'sessions': sorted({day for value in calendars for day in value['sessions']}),
                 'coverage': [span for value in calendars for span in value['coverage']]}
+        no_trade = [row for packet in packets for row in packet.get('no_trade', ())]
+        if no_trade:
+            result['no_trade'] = no_trade
         observed = [packet['data_as_of'] for packet in packets if packet.get('data_as_of')]
         if observed:
             result['data_as_of'] = max(observed)
@@ -594,6 +598,7 @@ class Collect:
                     self._transition(job, 'submit', phase='fetch')
             done = 0
             for batch in self._batches(codes, size, request, missing, starts):
+                job['phase'] = 'fetch'
                 packets = []
                 fetch_started = time.monotonic()
                 for code in batch:
@@ -616,6 +621,10 @@ class Collect:
                         if not isinstance(failures, list) or any(not isinstance(item, dict)
                                 or not item.get('error') for item in failures):
                             raise ValueError('packet failures must be a list of errors')
+                        if missing is not None:
+                            wanted = set(days)
+                            packet = {**packet, 'records': [row for row in packet['records']
+                                      if row['date'] in wanted]}
                         packets.append(packet)
                         job['failures'].extend(failures)
                         if not packet['records'] and not failures and code is not None:
@@ -640,6 +649,7 @@ class Collect:
                             progress.update(done=done, at=datetime.now().isoformat())
                 publish_started = time.monotonic()
                 if packets:
+                    job['phase'] = 'publish'
                     packet = self._join(packets)
                     if job['job_id'] in self._cancelled:
                         raise RuntimeError('collection cancelled before publish')
@@ -654,6 +664,14 @@ class Collect:
                             job['snapshot_id'] = result['ref'].sha256
                         if result.get('snapshot_id') is not None:
                             job['snapshot_id'] = result['snapshot_id']
+                        # Rows are in, their provenance is not. Counted as a
+                        # failure so the job lands on "partial" instead of
+                        # "succeeded": silence here is how 9 batches of audit
+                        # loss went unnoticed in service.log.
+                        if result.get('evidence_error'):
+                            job['evidence_error'] = result['evidence_error']
+                            job['failures'].append({'code': 'audit',
+                                                    'error': result['evidence_error']})
                     except Exception as error:
                         job['failures'].extend({'code': code, 'error': f'{type(error).__name__}: {error}'}
                             for item in packets for code in item['request'].get('codes', [None]))
@@ -668,6 +686,20 @@ class Collect:
                 self._save(job)
                 if job.get('blocked_reason'):
                     break
+            # Maintenance belongs at a job boundary, not inside a batch: a
+            # commit writes one Parquet file and nothing else ever merged them,
+            # so a table appended to for weeks becomes a table every later scan
+            # must open part by part. ``compact_bulk`` leaves a table alone
+            # below its threshold, so the rewrite is paid once per threshold
+            # commits. A failure here must not turn a finished collection into
+            # a failed one, so it is recorded and the job moves on.
+            if job['records'] and job['job_id'] not in self._cancelled:
+                try:
+                    merged = self.data.compact_bulk()
+                    if merged:
+                        job['compacted'] = merged
+                except Exception as error:
+                    job['compaction_error'] = f'{type(error).__name__}: {error}'
             if job['records'] and job['snapshot_id'] is None:
                 job['snapshot_id'] = self.methods.records(source, limit=0, include_audit=False)['snapshot_id']
             if job['failures']:
@@ -1342,6 +1374,8 @@ class Collect:
                     # had enough tries. Move the session on so the queue drains;
                     # the shortfall stays visible through coverage_pending.
                     changes.update(last_session=end.isoformat(), retry_at=None, retry_count=0)
+                    if not result.get('failures') and not result.get('blocked_reason'):
+                        changes['error'] = None
                     changes['next_at'] = (now + (time.monotonic() - started) + interval if interval else
                                           self._market_next(market, {**plan, **changes}, now))
                 else:

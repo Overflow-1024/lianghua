@@ -42,6 +42,13 @@ def _daily_row(day, code='600000', close=10.5):
             'amount': 100 * close, 'tradestatus': 1.0}
 
 
+
+def stored_pages(bus, row):
+    """The page bodies an audit row names, in its order."""
+    bodies = {item['sha256']: item['page']
+              for item in bus.scan(TableQuery('collection_pages')).table.to_pylist()}
+    return [json.loads(bodies[key]) for key in row['pages']]
+
 class CollectionTests(unittest.TestCase):
     def test_task_recovery_and_schedule_queries_do_not_read_raw_logs(self):
         from collect.core import Collect
@@ -61,7 +68,8 @@ class CollectionTests(unittest.TestCase):
             bus.define(TableDef('collection_schedules', {'source_id': 'VARCHAR', 'settings': 'JSON'}, ('source_id',), ('settings',)))
             bus.put_rows('collection_jobs', [{'job_id': 'one', 'settings': json.dumps(job)}], keys=('job_id',))
             bus.put_rows('collection_schedules', [{'source_id': 'fixture', 'settings': json.dumps(schedule)}], keys=('source_id',))
-            bus.define(TableDef('collection_audit', {'id': 'VARCHAR', 'settings': 'JSON'}, ('id',)))
+            from collect.methods import audit_table
+            bus.define(audit_table())
             bus.put_rows('collection_audit', [{'id': 'audit', 'settings': '{"event":"old"}'}], keys=('id',))
             collect = Collect(sources, Methods(bus))
             self.assertEqual(collect.status("one"), job)
@@ -725,8 +733,12 @@ class CollectionTests(unittest.TestCase):
             self.assertNotIn('raw', document)
             self.assertNotIn('incoming', document)
             self.assertEqual(document['scope'], {'dataset_id': 'fixture'})
-            self.assertEqual([json.loads(page) for page in row['pages']],
+            # The row names its page; the body is stored once, by content.
+            pages = methods.data.scan(TableQuery('collection_pages')).table.to_pylist()
+            self.assertEqual([page['sha256'] for page in pages], row['pages'])
+            self.assertEqual([json.loads(page['page']) for page in pages],
                              [{'page': 'one page, two records'}])
+            self.assertEqual(row['snapshot_id'], 'snap-1')
             self.assertEqual(row['page_index'], [0, 0])
             # A clock the sort can use, not a string it must compare.
             self.assertEqual(row['collected_at'].isoformat(), '2026-01-01T00:00:00')
@@ -739,6 +751,15 @@ class CollectionTests(unittest.TestCase):
             self.assertEqual([entry['raw_page'] for entry in rebuilt['incoming']], [0, 0])
             # Two records, one page: neither is billed for the other's copy.
             self.assertEqual(methods.record_evidence(second), [{'page': 'one page, two records'}])
+            # The same snapshot seen again later is the same snapshot: no new
+            # row, no new page.
+            methods.log({'snapshot_id': 'snap-1', 'collected_at': '2026-01-02T00:00:00+00:00',
+                         'request': {'codes': ['A', 'B']}, 'scope': {'dataset_id': 'fixture'},
+                         'incoming': [{'record_hash': _sha256(first), 'raw_page': 0},
+                                      {'record_hash': _sha256(second), 'raw_page': 0}],
+                         'raw': [{'page': 'one page, two records'}]})
+            self.assertEqual(methods.data.scan(TableQuery('collection_audit')).table.num_rows, 1)
+            self.assertEqual(methods.data.scan(TableQuery('collection_pages')).table.num_rows, 1)
 
     def test_methods_publish_accepts_non_security_packets_and_source_id_is_authoritative(self):
         from collect.methods import Methods
@@ -784,6 +805,36 @@ class CollectionTests(unittest.TestCase):
             self.assertEqual(result['records'], 1)
             self.assertEqual(collect.status(result['job_id'])['outcome'], 'succeeded')
             collect.close()
+
+    def test_a_publish_whose_evidence_never_landed_is_not_reported_as_succeeded(self):
+        # The rows commit first and the audit row after. The audit used to fail
+        # into a bare warning, so nine batches whose pages blew the memory limit
+        # were counted as clean in service.log. Traceability is the product here,
+        # so a job without its evidence is partial, not succeeded.
+        from collect.core import Collect
+        from collect.methods import Methods
+        from collect.sources import Sources
+
+        with tempfile.TemporaryDirectory() as root:
+            bus = DataBus(DataStore(Path(root)))
+            sources = Sources(bus)
+            sources.register({'id': 'fixture', 'name': 'Fixture', 'method': 'fixture',
+                              'frequency': 'daily', 'defaults': {},
+                              'params': {'key_fields': ['code', 'date']}})
+            methods = Methods(bus, {
+                'fixture': lambda source, request: {
+                    'records': [{'code': '600002', 'date': request['date'], 'close': 11.0}],
+                    'raw': [], 'data_as_of': request['date'],
+                    'scope': {'symbols': ['600002'], 'universe': 'fixed_symbols'},
+                },
+            })
+            with patch.object(Methods, 'log', side_effect=MemoryError('Out of Memory')):
+                result = Collect(sources, methods).run(
+                    {'source_id': 'fixture', 'date': '2026-10-15'})
+            self.assertEqual(result['records'], 1)
+            self.assertEqual(result['outcome'], 'partial')
+            self.assertIn('Out of Memory', result['evidence_error'])
+            self.assertIn('audit', result['error'])
 
     def test_collect_freezes_source_defaults_and_request_overrides_them(self):
         from collect.core import Collect
@@ -958,7 +1009,10 @@ class CollectionTests(unittest.TestCase):
             self.assertEqual(facts['daily']['symbols'], 2)
             self.assertEqual(facts['daily']['duplicate_keys'], 1)
             self.assertEqual(facts['daily']['invalid_price_rows'], 1)
-            self.assertEqual(facts['daily']['missing_fields']['open'], 1)
+            # The row without `open` is suspended (tradestatus 0), and a halt
+            # has no field to report; it is still a price fault, which the
+            # assertion above already proves.
+            self.assertEqual(facts['daily']['missing_fields']['open'], 0)
             self.assertEqual(facts['daily']['trade_state_issues']['trading_without_turnover'], 1)
             self.assertEqual(facts['stock_info']['rows'], 2)
             self.assertEqual(facts['valuation']['rows'], 1)
@@ -1391,6 +1445,35 @@ class CollectionTests(unittest.TestCase):
                 SimpleNamespace(query_trade_dates=lambda **kwargs: Response()),
                 '2026-10-13', '2026-10-14')
 
+    def test_trade_calendar_tolerates_an_unpublished_year_end(self):
+        """The lookahead past `required` is a hint; a provider that only knows
+        this year must not make every December collection fail."""
+        from collect.methods import BaostockDaily
+        class Response:
+            error_code = '0'
+            error_msg = ''
+            fields = ['calendar_date', 'is_trading_day']
+            def __init__(self, start, end):
+                from datetime import date, timedelta
+                first, last = date.fromisoformat(start), date.fromisoformat(end)
+                self.rows = [[(first + timedelta(days=offset)).isoformat(), '1']
+                             for offset in range((last - first).days + 1)]
+            def next(self):
+                return bool(self.rows)
+            def get_row_data(self):
+                return self.rows.pop(0)
+
+        def answered(horizon):
+            return SimpleNamespace(query_trade_dates=lambda **kwargs: Response(kwargs['start_date'], horizon))
+
+        sessions, raw = BaostockDaily.trade_calendar(
+            answered('2026-12-31'), '2026-12-01', '2027-01-02', must_cover='2026-12-02')
+        self.assertEqual(raw['coverage'], {'start': '2026-12-01', 'end': '2026-12-31'})
+        self.assertEqual(sessions[-1].isoformat(), '2026-12-31')
+        with self.assertRaisesRegex(ValueError, 'does not cover the full request'):
+            BaostockDaily.trade_calendar(
+                answered('2026-11-30'), '2026-12-01', '2027-01-02', must_cover='2026-12-02')
+
     def test_daily_can_collect_status_without_price_fields(self):
         from collect.methods import collect_daily
         from types import SimpleNamespace
@@ -1587,7 +1670,7 @@ class CollectionTests(unittest.TestCase):
             events = bus.scan(TableQuery('collection_audit')).table.to_pylist()
             self.assertEqual(len(events), 1)
             # The pages are a column now, not a key of the snapshot document.
-            self.assertEqual([json.loads(page) for page in events[0]['pages']], packet['raw'])
+            self.assertEqual(stored_pages(bus, events[0]), packet['raw'])
 
     def test_financial_versions_reach_databus_without_rewriting_history(self):
         from collect.methods import EastmoneyFundamentals
@@ -1689,7 +1772,7 @@ class CollectionTests(unittest.TestCase):
                       'data_type': 'facts', 'storage_id': 'fundamentals', 'dataset_id': 'fixture'}
             self.assertEqual(methods.publish(source, packet)['records'], 2)
             audit = bus.scan(TableQuery('collection_audit')).table.to_pylist()
-            self.assertEqual([json.loads(page) for page in audit[0]['pages']], packet['raw'])
+            self.assertEqual(stored_pages(bus, audit[0]), packet['raw'])
 
     def test_financial_latest_starts_at_the_oldest_security_watermark(self):
         from collect.methods import Methods

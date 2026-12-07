@@ -20,6 +20,13 @@ SOURCE = {'id': 'calendar_source', 'name': 'Calendar', 'method': 'baostock_calen
 MARKET = {'scope': 'TEST', 'calendar': 'calendar:test', 'calendar_source': SOURCE['id']}
 
 
+
+def stored_pages(bus, row):
+    """The page bodies an audit row names, in its order."""
+    bodies = {item['sha256']: item['page']
+              for item in bus.scan(TableQuery('collection_pages')).table.to_pylist()}
+    return [json.loads(bodies[key]) for key in row['pages']]
+
 class Provider:
     def __init__(self, *, omit=None, error=False):
         self.omit, self.error, self.logged_out = omit, error, False
@@ -83,9 +90,12 @@ class CalendarSourceTests(unittest.TestCase):
         self.assertEqual(calendar['sessions'], ['2026-11-12', '2026-11-13', '2026-11-16',
                                                 '2026-11-17', '2026-11-19', '2026-11-20'])
         audits = self.bus.scan(TableQuery('collection_audit')).table.to_pylist()
-        events = [json.loads(row['settings']) for row in audits]
-        self.assertTrue(any(event.get('snapshot_id') == job['snapshot_id']
-                            and 'calendar_date' in json.dumps(event.get('raw')) for event in events))
+        # Raw pages live in their own column; settings keeps the identity. The
+        # audit row is only evidence if both halves agree on the snapshot.
+        event = next(row for row in audits
+                     if json.loads(row['settings'])['snapshot_id'] == job['snapshot_id'])
+        self.assertEqual(json.loads(event['settings'])['source_id'], SOURCE['id'])
+        self.assertIn('calendar_date', json.dumps(stored_pages(self.bus, event)))
 
     def test_incomplete_or_failed_provider_never_changes_calendar(self):
         for provider in (Provider(omit='2026-11-18'), Provider(error=True)):
