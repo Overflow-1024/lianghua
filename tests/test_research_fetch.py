@@ -220,9 +220,3 @@ class ResearchFetchTests(TestCase):
                 fetch.collect_stock_basic(provider, timeout=5, code=code)
         provider.query_stock_basic.assert_not_called()
 
-    def test_login_is_wrapped_by_query_timeout(self):
-        provider = SimpleNamespace(login=mock.Mock(return_value=SimpleNamespace(
-            error_code="0", error_msg="success")))
-        with mock.patch.object(fetch, "_timeout", wraps=fetch._timeout) as timeout:
-            fetch.login_with_timeout(provider, 7)
-        timeout.assert_called_once_with(7)

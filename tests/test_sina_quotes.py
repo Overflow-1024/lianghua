@@ -69,3 +69,11 @@ class SinaQuotesTests(TestCase):
         self.assertEqual([row['code'] for row in packet['records']], codes[:50])
         self.assertEqual([row['raw_page'] for row in packet['records']], [0] * 25 + [1] * 25)
         self.assertEqual([item['code'] for item in packet['failures']], [codes[-1]])
+
+    def test_snapshot_returns_open_previous_and_live_ohlc(self):
+        from collect.methods import SinaQuotes
+
+        snap = SinaQuotes.snapshot(['sh.510300'], transport=lambda _: line('sh510300', price='4.100'))
+        row = snap['sh.510300']
+        self.assertEqual((row['open'], row['previous_close'], row['price']), (4.065, 4.023, 4.1))
+        self.assertEqual((row['high'], row['low'], row['date'], row['time']), (4.084, 4.031, '2026-11-24', '15:34:59'))

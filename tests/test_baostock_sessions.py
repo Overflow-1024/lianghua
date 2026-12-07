@@ -99,6 +99,29 @@ class BaostockSessionTests(unittest.TestCase):
         self.assertEqual(events, [('login', 'daily'), ('logout', 'daily'),
                                   ('login', 'calendar'), ('logout', 'calendar')])
 
+    def test_login_and_logout_do_not_reach_stdout(self):
+        # The SDK prints "login success!"/"logout success!" itself; a job that
+        # retries would repaint the log with it on every attempt.
+        from contextlib import redirect_stdout
+        from io import StringIO
+        from collect.methods import baostock_login, baostock_logout
+        provider = SimpleNamespace(
+            login=lambda: (print('login success!'), SimpleNamespace(error_code='0', error_msg=''))[1],
+            logout=lambda: print('logout success!'))
+        captured = StringIO()
+        with redirect_stdout(captured):
+            baostock_login(provider)
+            baostock_logout(provider)
+        self.assertEqual(captured.getvalue(), '')
+
+    def test_a_failed_login_is_still_an_error(self):
+        from collect.methods import ProviderError, baostock_login
+        provider = SimpleNamespace(login=lambda: SimpleNamespace(
+            error_code='10001001', error_msg='用户未登录'))
+        with self.assertRaises(ProviderError) as caught:
+            baostock_login(provider)
+        self.assertEqual(caught.exception.error_code, '10001001')
+
 
 if __name__ == '__main__':
     unittest.main()

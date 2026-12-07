@@ -15,6 +15,7 @@ export interface ListQuery {
 }
 
 export type Route =
+  | {name: 'paper'}
   | {name: 'market'}
   | {name: 'strategies'; list: ListQuery}
   | {name: 'strategy'; key: string}
@@ -56,6 +57,7 @@ export function parse(hash: string): Route {
   if (parts[0] === 'radar') {
     return parts[1] ? {name: 'radarTarget', target: decodeURIComponent(parts[1])} : {name: 'radar'};
   }
+  if (parts[0] === 'paper') return {name: 'paper'};
   if (parts[0] === 'data') return {name: 'data'};
   return {name: 'market'};
 }
@@ -81,6 +83,7 @@ export function href(route: Route): string {
     case 'run': return `#/runs/${encodeURIComponent(route.id)}`;
     case 'radar': return '#/radar';
     case 'radarTarget': return `#/radar/${encodeURIComponent(route.target)}`;
+    case 'paper': return '#/paper';
     case 'data': return '#/data';
     default: return '#/market';
   }

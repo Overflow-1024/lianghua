@@ -105,9 +105,7 @@ test('the data page observes one stream and writes only after user events', asyn
   assert.ok(tree.nodes.some(node=>node.props.role==='progressbar'&&node.props['aria-valuenow']===37),
    'the current task exposes its live value to assistive tech');
   assert.ok(!tree.html.includes('event-bar'),'log lines must not carry progress bars');
-  // Rows written are the live proof the gap is closing; a frozen total alone
-  // makes a running backfill look stuck.
-  assert.ok(tree.html.includes('已补 ')&&tree.html.includes('12,840'),
+  assert.ok(tree.html.includes('已处理 ')&&tree.html.includes('12,840'),
    'a live task shows how many rows it has written');
   // 37/5204 rounds to 1%, which used to render a zero-width fill and read as
   // "stopped". Keep the real sub-percent reading and a visible stop instead.
@@ -222,14 +220,17 @@ test('the sidebar lists destinations, and creating or opening a run is not one',
   // A destination is a place you can be without first choosing an object.
   // "新建回测" is an action and "回测结果" is whatever you last opened, so
   // neither can be a peer of 行情 — they live at #/runs/new and #/runs/<id>.
-  assert.deepEqual(nav.map(n=>n.props['data-od-id']),['nav-market','nav-strategies','nav-radar','nav-data']);
+  assert.deepEqual(nav.map(n=>n.props['data-od-id']),['nav-paper','nav-market','nav-strategies','nav-radar','nav-data']);
   assert.match(tree.html,/行情/);assert.match(tree.html,/中控台/);
   assert.doesNotMatch(tree.html,/数据审核|数据同步|营销/);
   assert.equal(f.calls.length,0);
   nav.find(node=>node.props['data-od-id']==='nav-radar').props.onClick();
   assert.deepEqual(routeNow(),{name:'radar'});
   assert.match(f.render().html,/<h1>雷达<\/h1>/);
-  assert.equal(find(f.render(),'搜索证券代码或名称').type,'search');
+  const dailyLink=find(f.render(),'国家队入场');
+  assert.equal(dailyLink.href,'#/radar/daily');
+  go({name:'radarTarget',target:'daily'});
+  assert.deepEqual(routeNow(),{name:'radarTarget',target:'daily'});
  }finally{go({name:'market'});f.core.dispose()}
 });
 
@@ -455,4 +456,65 @@ test('market kline reads the stored span and has no range picker',async()=>{
  // data.bars must not be pinned to a window: no start/end in its request.
  const barsCall=source.split('\n').find(line=>line.includes("'data.bars'"));
  assert.ok(barsCall&&!barsCall.includes('start')&&!barsCall.includes('end'),'bars request must not pass a window');
+});
+
+test('paper log distinguishes pending orders, fills, cancellations and a recorded hold',async()=>{
+ const plan={as_of:'2026-12-02',next_session:'2026-12-03',
+  orders:[{symbol:'A',side:'buy',shares:100},{symbol:'B',side:'sell',shares:200}]};
+ const f=fixture({'paper.report':{rows:[{at:'2026-12-03',equity:1000,executed_plan:plan,
+  trades:[{symbol:'A',side:'buy',shares:100,price:2,gross_amount:200}],
+  cancelled:[{symbol:'B',side:'sell',shares:200,reason:'session_ended'}]}],
+  today:{cash:800,positions:{A:100},equity:1000},
+  plan:{as_of:'2026-12-03',next_session:'2026-12-04',orders:[]}}});
+ try{
+  go({name:'paper'});
+  await f.read('apple:paper','paper.report',{});
+  const html=f.render().html;
+  for(const action of ['准备买入','准备卖出','买入','撤销卖单','什么都不做','session_ended'])
+   assert.ok(html.includes(action),action);
+  assert.ok(!html.includes('等待策略决策'));
+ }finally{go({name:'market'});f.core.dispose()}
+});
+
+test('paper workspace stays viewport-bounded and collapses long order lists and history',async()=>{
+ const orders=Array.from({length:25},(_,i)=>({symbol:`sh.6000${String(i).padStart(2,'0')}`,side:'buy',shares:100*(i+1),reason:'regime_h8'}));
+ const rows=Array.from({length:45},(_,i)=>({
+  at:`2026-10-${String((i%28)+1).padStart(2,'0')}-${i}`,
+  equity:1_000_000+i*1000,cash:900_000,positions:{'sh.600000':100},trades:[],
+ }));
+ const f=fixture({'paper.report':{rows,today:{at:rows[rows.length-1].at,equity:1_044_000,cash:900_000,positions:{'sh.600000':100}},
+  previous:{at:rows[rows.length-2].at,equity:1_043_000},change:1000,change_pct:0.001,since_start_pct:0.044,days:45,
+  plan:{as_of:'2026-12-04',next_session:'2026-12-07',orders}}});
+ try{
+  go({name:'paper'});
+  await f.read('apple:paper','paper.report',{});
+  const html=f.render().html;
+  assert.ok(html.includes('paper-page'),'paper route uses viewport-locked container');
+  assert.ok(html.includes('下日委托 (25)'),'blotter tab shows order count');
+  assert.ok(html.includes('当前持仓 (1)'),'blotter tab shows position count');
+  assert.ok(html.includes('历史净值 (45)'),'blotter tab shows ledger row count');
+  assert.ok(html.includes('展开全部 25 条委托'),'long plan list is collapsed inside log rail');
+  assert.ok(html.includes('加载更早记录（还有 15 天）'),'long daily log is paginated inside rail');
+ }finally{go({name:'market'});f.core.dispose()}
+});
+
+test('paper workspace renders live opening fills and intraday MTM marks',async()=>{
+ const f=fixture({'paper.report':{
+  rows:[{at:'2026-12-04',equity:1_000_000,cash:1_000_000,positions:{}}],
+  today:{at:'2026-12-04',equity:1_000_000,cash:1_000_000,positions:{}},
+  plan:null,
+  session:{at:'2026-12-07',executed_at:'2026-12-07T09:31:00+08:00',cash:960_000,
+   positions:{'sh.600308':15000},trades:[{symbol:'sh.600308',side:'buy',shares:15000,price:2.53,gross_amount:37950}]},
+  live:{at:'2026-12-07',quote_at:'2026-12-07T11:30:00+08:00',phase:'trading',cash:960_000,market_value:39000,
+   equity:999_000,positions:{'sh.600308':15000},change:-1000,change_pct:-0.001,since_start_pct:-0.001,
+   marks:{'sh.600308':{name:'华泰股份',shares:15000,cost:2.53,open:2.52,previous_close:2.53,price:2.60,market_value:39000,pnl:1050,pnl_pct:0.0277,change_pct:0.0277}}},
+ }});
+ try{
+  go({name:'paper'});
+  await f.read('apple:paper','paper.report',{});
+  const html=f.render().html;
+  for(const token of ['盘中实时','开盘已成交','华泰股份','sh.600308','买入'])
+   assert.ok(html.includes(token),token);
+  assert.ok(!html.includes('等待策略决策'),'executed live session does not show waiting warning');
+ }finally{go({name:'market'});f.core.dispose()}
 });

@@ -217,6 +217,29 @@ class ProtocolBoundaryTests(unittest.TestCase):
                     kernel_importers.append(path.relative_to(root).as_posix())
         self.assertEqual(kernel_importers, ["src/backend.py"])
 
+    def test_framework_does_not_import_concrete_strategies(self):
+        root = Path(__file__).resolve().parents[1]
+        violations = []
+        for folder in ("src", "frontend", "tools"):
+            base = root / folder
+            if not base.exists():
+                continue
+            for path in sorted(base.rglob("*.py")):
+                rel = path.relative_to(root).as_posix()
+                if rel.startswith("src/plugins/strategies/"):
+                    continue
+                tree = ast.parse(path.read_text(encoding="utf-8"), filename=rel)
+                for node in ast.walk(tree):
+                    if isinstance(node, ast.Import):
+                        for alias in node.names:
+                            if "plugins.strategies" in alias.name:
+                                violations.append((rel, node.lineno, alias.name))
+                    elif isinstance(node, ast.ImportFrom):
+                        mod = node.module or ""
+                        if "plugins.strategies" in mod:
+                            violations.append((rel, node.lineno, mod))
+        self.assertEqual(violations, [])
+
         source = (root / "frontend/web/src/main.tsx").read_text()
         self.assertIn("createBackend", source)
         self.assertIn("<App backend={backend}", source)
@@ -236,12 +259,16 @@ class ProtocolBoundaryTests(unittest.TestCase):
                             and decorator.func.attr in {"get", "post", "put", "patch", "delete"}
                             and decorator.args
                             and isinstance(decorator.args[0], ast.Constant)
-                            and str(decorator.args[0].value).startswith("/api/")):
+                            and str(decorator.args[0].value).startswith(("/api/", "/healthz"))):
                         routes.append((path.relative_to(root).as_posix(), decorator.args[0].value))
         # The console stream is an explicit read-only exception: it carries the
         # same loopback guard and enters the backend through the same protocol,
         # but it is a GET so EventSource can hold it open without preflight.
+        # ``/healthz`` is named here for the same reason: it is the serving
+        # predicate a launcher asks, and a route outside this inventory would be
+        # a route nobody reviewed.
         self.assertEqual(routes, [
+            ("frontend/web.py", "/healthz"),
             ("frontend/web.py", "/api/console/stream"),
             ("frontend/web.py", "/api/protocol"),
         ])
@@ -253,7 +280,9 @@ class ProtocolBoundaryTests(unittest.TestCase):
         self.assertEqual(set(operations), {
             "backtest.strategies", "backtest.prepare", "backtest.run",
             "backtest.submit", "backtest.job", "radar.scan", "radar.flow",
-            "cli.backtest", "cli.predict", "service.info", "collection.describe", "collection.inspect", "collection.run", "research.runs", "research.run", "research.benchmarks",
+            "radar.intraday", "radar.daily", "radar.vix",
+            "cli.backtest", "cli.predict", "service.info", "paper.report", "paper.advance",
+            "collection.describe", "collection.inspect", "collection.run", "research.runs", "research.run", "research.benchmarks",
             "research.benchmark", "data.research_inputs", "collection.sources", "collection.sync",
             "collection.schedule", "collection.job", "collection.snapshot",
             "collection.evidence",

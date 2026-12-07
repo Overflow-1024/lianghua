@@ -337,6 +337,73 @@ class RadarDailyVerdictTests(unittest.TestCase):
             self.assertIn('未达', timeline[-1]['reason'])
 
 
+class RadarVixTests(unittest.TestCase):
+    """VIX is FRED context: one fetch, cached, scored without the catalog."""
+
+    @staticmethod
+    def _series(high=False):
+        from datetime import date, timedelta
+
+        values = [14.0 + (i % 7) * 0.2 for i in range(260)]
+        values[-1] = 38.0 if high else 13.5
+        start = date(2025, 11, 10)
+        return 'observation_date,VIXCLS\n' + ''.join(
+            f'{(start + timedelta(days=i)).isoformat()},{value:.2f}\n'
+            for i, value in enumerate(values))
+
+    def _radar(self, csv):
+        radar = Radar.__new__(Radar)
+        radar._vix_cache = None
+        calls = []
+
+        def transport(_url):
+            calls.append(_url)
+            return csv
+
+        return radar, calls, transport
+
+    def test_vix_scores_percentile_and_caches_for_the_day(self):
+        from collect.methods import FredSeries
+
+        radar, calls, transport = self._radar(self._series(high=True))
+        with patch.object(FredSeries, 'get', staticmethod(transport)):
+            first = radar._vix()
+            second = radar._vix()
+        self.assertEqual(len(calls), 1)  # one public fetch per process day
+        self.assertTrue(first['available'])
+        self.assertEqual(first['level'], 38.0)
+        self.assertEqual(first['regime'], '高波动')
+        self.assertEqual(first['state'], 'signal')
+        self.assertGreaterEqual(first['pct'], 0.99)
+        self.assertLessEqual(len(first['days']), 40)
+        self.assertEqual(second, first)
+
+    def test_vix_quiet_day_and_provider_failure(self):
+        from collect.methods import FredSeries
+
+        radar, _, transport = self._radar(self._series())
+        with patch.object(FredSeries, 'get', staticmethod(transport)):
+            quiet = radar._vix()
+        self.assertEqual(quiet['regime'], '低波动')
+        self.assertEqual(quiet['state'], 'clear')
+
+        broken, _, _ = self._radar('')
+        def fail(_url):
+            raise OSError('offline')
+        with patch.object(FredSeries, 'get', staticmethod(fail)):
+            result = broken._vix()
+        self.assertEqual(result['state'], 'unavailable')
+        self.assertEqual(result['days'], [])
+
+    def test_handle_routes_vix_and_rejects_inputs(self):
+        radar = Radar.__new__(Radar)
+        with patch.object(radar, '_vix', return_value={'state': 'clear'}) as mocked:
+            self.assertEqual(radar.handle('radar.vix', {}), {'state': 'clear'})
+            mocked.assert_called_once_with()
+        with self.assertRaises(ValueError):
+            radar.handle('radar.vix', {'q': 'x'})
+
+
 class RadarIntradayTests(unittest.TestCase):
     """The session scan caches per day and decides on cross-section breadth."""
 
@@ -371,6 +438,12 @@ class RadarIntradayTests(unittest.TestCase):
             self.assertTrue(first['signal'])
             self.assertEqual(first['burst_count'], 5)
             self.assertEqual(first['state'], 'signal')
+            # The chart needs the underlying line, not just the burst verdict.
+            top = first['items'][0]
+            self.assertEqual(len(top['series']), 48)
+            self.assertTrue(all('at' in point and 'amount' in point and 'close' in point
+                                for point in top['series']))
+            self.assertEqual(top['window'][1] - top['window'][0], 3)
             second = radar._intraday(day='2026-11-27')
             self.assertEqual(len(calls), 1)  # cached: no second provider hit
 

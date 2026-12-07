@@ -71,6 +71,64 @@ class Radar:
         # per session so opening the radar costs one fetch per day, not one per
         # render — this is the "scan once a day, keep only the verdict" idea.
         self._intraday_cache = {}
+        # VIX is a public daily series; one fetch per process day is enough.
+        self._vix_cache = None
+
+    def _vix(self):
+        """Market risk regime from FRED's VIXCLS, the official Cboe close.
+
+        VIX is context, not a fourth national-team criterion, and a stream, not
+        an asset: fetch the public series, score it in memory, cache for the
+        day, write nothing. Percentile uses `bisect` over ~250 numbers — the
+        whole point is that no 21 GB catalog is opened for a public series.
+        """
+        from bisect import bisect_right
+        from datetime import date as _date, timedelta as _delta
+
+        today = datetime.now(ZoneInfo('Asia/Shanghai')).date()
+        if self._vix_cache is not None and self._vix_cache[0] == today:
+            return self._vix_cache[1]
+        unavailable = {'state': 'unavailable', 'as_of': None, 'watermark': None,
+                       'level': None, 'pct': None, 'change': None, 'regime': '未知',
+                       'days': [], 'available': False}
+        try:
+            from collect.methods import FredSeries
+            packet = FredSeries({}).collect({
+                'codes': ['fred.vixcls'],
+                'start': (today - _delta(days=400)).isoformat(),
+                'end': today.isoformat(), 'fields': ['close']})
+        except Exception:
+            self._vix_cache = (today, unavailable)
+            return unavailable
+        points = [(row['date'], float(row['close'])) for row in packet['records']]
+        points.sort()
+        if not points:
+            self._vix_cache = (today, unavailable)
+            return unavailable
+        closes = [value for _, value in points]
+        # A trailing year of observations is the reference distribution; the
+        # current level's rank in it is comparable across volatility regimes.
+        year = closes[-250:]
+        ranked = sorted(year)
+        pct = bisect_right(ranked, closes[-1]) / len(ranked)
+        change = closes[-1] - closes[-2] if len(closes) > 1 else None
+        if pct >= 0.90 or closes[-1] >= 30:
+            regime = '高波动'
+        elif pct <= 0.20:
+            regime = '低波动'
+        else:
+            regime = '常态'
+        # Only the recent tail is carried to the UI; the rest of the series is
+        # discarded after scoring.
+        tail = [{'date': day, 'close': value,
+                 'pct': bisect_right(ranked, value) / len(ranked)}
+                for day, value in points[-40:]]
+        result = {'state': 'signal' if regime == '高波动' else 'clear',
+                  'as_of': points[-1][0], 'watermark': points[-1][0],
+                  'level': closes[-1], 'pct': pct, 'change': change,
+                  'regime': regime, 'days': tail, 'available': True}
+        self._vix_cache = (today, result)
+        return result
 
     def _reference(self, source_id):
         sources = {source['id']: source for source in self.data.registry()['sources']}
@@ -358,6 +416,8 @@ class Radar:
             result = analyse([float(r['amount']) for r in rows])
             if result['burst']:
                 start = result['residual_window_start']
+                ordered = sorted(rows, key=lambda row: row['time'])
+                position = {row['time']: index for index, row in enumerate(ordered)}
                 items.append({
                     'date': day, 'code': code, 'name': code,
                     'at': rows[start]['time'],
@@ -366,6 +426,14 @@ class Radar:
                     'baseline': None, 'samples': len(rows),
                     'residual_share': result['residual_window_share'],
                     'status': 'surge',
+                    # The burst verdict is only a summary. Carry the underlying
+                    # 5-minute line so the reader can see where the buying
+                    # actually landed instead of trusting a single number.
+                    'series': [{'at': row['time'], 'amount': float(row['amount']),
+                                'close': float(row['close']) if row.get('close') is not None else None}
+                               for row in ordered],
+                    'window': [position[rows[start]['time']],
+                               position[rows[start]['time']] + result['window_buckets']],
                 })
         items.sort(key=lambda item: item['residual_share'], reverse=True)
         scored = sum(1 for code in codes if len(by_code.get(code, [])) >= 40)
@@ -521,6 +589,10 @@ class Radar:
             return self._daily(
                 days=value.get('days', 40), min_ratio=value.get('min_ratio'),
                 min_amount=value.get('min_amount'), min_breadth=value.get('min_breadth'))
+        if operation == 'radar.vix':
+            if value not in (None, {}):
+                raise ValueError('radar vix accepts no inputs')
+            return self._vix()
         if operation == 'radar.intraday':
             fields = {'day', 'codes'}
             if not isinstance(value, dict) or set(value) - fields:

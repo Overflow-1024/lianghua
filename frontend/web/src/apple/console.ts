@@ -11,7 +11,7 @@ export interface ConsoleModule {
   /** Current readings of work in flight. One task, one progress bar.
    *  `label` is the human name; `id` is the stable machine identifier for diagnosis.
    *  `records` is rows written so far — the live proof a data gap is closing. */
-  tasks?: {label: string; id?: string; done: number; total: number; at: string | null; records?: number}[];
+  tasks?: {label: string; id?: string; phase?: string | null; done: number; total: number; at: string | null; records?: number}[];
   /** Facts that already happened. Append-only, newest last. */
   events: {
     at: string | null;

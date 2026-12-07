@@ -51,6 +51,7 @@ class Kernel:
         self._settlement_type = settlement_type
         self._calculation = calculation
         self._lock = Lock()
+        self._query_purpose = "trade"
 
     def run(self, request: BacktestRequest) -> BacktestResponse:
         self._check_request(request)
@@ -58,6 +59,7 @@ class Kernel:
         try:
             return self._run(request)
         finally:
+            self._query_purpose = "trade"
             self._lock.release()
 
     def predict(self, request: BacktestRequest, accounts, *, pending) -> Prediction:
@@ -73,6 +75,7 @@ class Kernel:
         if request.settlement_parameters.get('accounting', 'account') != 'account':
             raise ValueError('prediction requires account accounting and real shares')
         self._claim()
+        self._query_purpose = "predict"
         try:
             prepared = self.prepare(request)
             dataset = prepared.dataset
@@ -141,6 +144,7 @@ class Kernel:
                               prices, buy_value, cash_gap, dataset.provenance,
                               prepared.effective_config, prepared.config_hash)
         finally:
+            self._query_purpose = "trade"
             self._lock.release()
 
     @staticmethod
@@ -164,6 +168,8 @@ class Kernel:
         strategy = self._load_strategy(request.strategy_id, dict(request.parameters))
         requirements = strategy.requirements()
         query = self._build_query(request, requirements)
+        if hasattr(query, "purpose") and query.purpose != self._query_purpose:
+            query = replace(query, purpose=self._query_purpose)
         describe = getattr(self._settlement_type, "describe", None)
         if callable(describe):
             settlement_config = describe(dict(request.settlement_parameters))
@@ -277,6 +283,7 @@ class Kernel:
                 raise self._search_failure(request, completed, "search produced no trials")
             return SearchResponse(tuple(completed), best_index)
         finally:
+            self._query_purpose = "trade"
             self._lock.release()
 
     def _run(self, request: BacktestRequest) -> BacktestResponse:

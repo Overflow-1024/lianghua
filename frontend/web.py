@@ -30,10 +30,13 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import time
 from collections.abc import AsyncIterable
 from contextlib import asynccontextmanager
+from datetime import datetime, timezone
 from importlib import import_module
+from pathlib import Path
 from urllib.parse import urlsplit
 from uuid import uuid4
 
@@ -49,6 +52,12 @@ LOOPBACK = {"127.0.0.1", "localhost", "::1"}
 MEDIA_TYPE = "application/json"
 BODY_LIMIT = 1 << 20          # one megabyte; a UiRequest is a few kilobytes
 BUDGET = 20.0                 # seconds a UI operation may hold the caller
+# The command line is not a page. A full-market replay over three intervals is
+# minutes of work, and cutting the caller off at the page budget answered 504
+# while the replay kept running: the trial never reached the archive, and each
+# retry stacked another replay on the same store until memory ran out. A person
+# at a terminal is the one waiting, so their request is not on a clock.
+COMMAND_BUDGET = None         # no deadline for operations a local command asks for
 TITLE = "协议请求未完成"
 
 # A control console shows a handful of facts that change at human speed. One
@@ -166,6 +175,36 @@ def create_app(backend: ui.BackendPort) -> FastAPI:
             backend.close()
 
     app = FastAPI(title="Lianghua Protocol Transport", lifespan=lifespan)
+    started_at = datetime.now(timezone.utc).isoformat()
+
+    @app.get("/healthz")
+    async def healthz(request: Request):
+        """Who this process is, so a launcher never has to guess.
+
+        A TCP accept on the port proves that something is listening, nothing
+        more: a backend whose supervisor died keeps its socket until it is
+        reaped, and a launcher that trusts the accept adopts a corpse and
+        reports "复用现有进程" while every request fails behind it.  Liveness,
+        readiness and ownership are three different answers, and this is the
+        one only the process itself can give.
+
+        Answering at all is readiness: uvicorn does not accept a connection
+        until the lifespan above has started the backend, so a 200 here means
+        the catalog is open and the protocol is mounted.  ``catalog`` is the
+        identity — a second checkout serving the same port names a different
+        file.  ``started_by`` is the supervisor that launched it, because
+        "由临时会话启动" is a fact a person needs to see.
+        """
+        refusal = _guard(request)
+        if refusal is not None:
+            return refusal
+        return {
+            "service": "lianghua-backend",
+            "pid": os.getpid(),
+            "started_at": started_at,
+            "catalog": str(Path.cwd() / "data" / "catalog.duckdb"),
+            "started_by": os.environ.get("LIANGHUA_STARTED_BY", "unknown"),
+        }
 
     @app.get("/api/console/stream")
     async def console_stream(request: Request):
@@ -251,18 +290,19 @@ async def _system_state(backend: ui.BackendPort) -> dict:
 
 
 async def _run(backend: ui.BackendPort, message):
-    """Run one operation under a deadline.
+    """Run one operation under a deadline. Command-line calls get none.
 
     The backend work happens in a thread, and a thread cannot be cancelled, so
     this bounds how long the *caller* waits rather than how long the work runs.
-    Without a bound, one expensive operation holds the request forever: the
-    browser gives up, the query keeps going, and every later request queues
-    behind whatever the store is still busy with.
+    That bound exists for the page: a browser that gave up while the query kept
+    going would queue every later request behind it. A local command is the
+    opposite case — its caller is the only one waiting, and by definition it
+    asked for the long job. Bounding it there only loses the result.
     """
-
+    budget = COMMAND_BUDGET if (message.operation.startswith("cli.") or message.operation == "collection.run") else BUDGET
     try:
         return await asyncio.wait_for(
-            asyncio.to_thread(lambda: asyncio.run(backend.send(message))), BUDGET)
+            asyncio.to_thread(lambda: asyncio.run(backend.send(message))), budget)
     except TimeoutError:
         raise _OverBudget(message.operation) from None
 

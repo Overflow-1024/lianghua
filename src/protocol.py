@@ -10,6 +10,7 @@ from dataclasses import asdict, dataclass, field, is_dataclass
 from datetime import date, datetime, time, timezone
 from decimal import Decimal
 from enum import StrEnum
+from functools import lru_cache
 from math import isfinite
 from types import MappingProxyType
 from typing import Literal, Protocol as TypingProtocol, TypeAlias
@@ -163,7 +164,9 @@ def _name(value: str, name: str) -> None:
 
 def _readonly(values: Mapping) -> Mapping:
     """Expose a mapping without copying it or stacking proxy layers."""
-    return values if isinstance(values, MappingProxyType) else MappingProxyType(values)
+    if isinstance(values, MappingProxyType) or getattr(values, "_readonly_view", False):
+        return values
+    return MappingProxyType(values)
 
 
 def _decimal(value: Decimal, name: str, *, positive: bool = False) -> None:
@@ -261,7 +264,8 @@ class HistoryBar:
 
     def __post_init__(self) -> None:
         _aware(self.at, "history timestamp")
-        object.__setattr__(self, "fields", MappingProxyType(dict(self.fields)))
+        fields = self.fields if getattr(self.fields, "_readonly_view", False) else MappingProxyType(dict(self.fields))
+        object.__setattr__(self, "fields", fields)
 
 
 @dataclass(frozen=True)
@@ -416,7 +420,7 @@ class DataQuery:
             raise ValueError("history must be a positive integer")
         if self.price_basis not in {"adjusted", "raw"}:
             raise ValueError("unsupported query price basis")
-        if self.purpose not in {"trade", "compare"}:
+        if self.purpose not in {"trade", "compare", "predict"}:
             raise ValueError("unsupported query purpose")
         if not isinstance(self.universe, str) or not self.universe.strip():
             raise ValueError("universe is required")
@@ -772,6 +776,28 @@ def _calendar_covers(coverage, start, end):
     return any(left <= start and end <= right for left, right in coverage)
 
 
+_MARKET_PREFIX_RE = re.compile(r"[a-z][a-z0-9_-]{0,7}")
+_MARKET_NUMBER_RE = re.compile(r"[a-z0-9][a-z0-9_-]{0,63}")
+_SIX_DIGIT_RE = re.compile(r"\d{6}")
+
+
+@lru_cache(maxsize=65536)
+def _normalize_security_id_cached(code: str) -> str:
+    value = code.strip().lower()
+    if "." in value:
+        market, number = value.split(".", 1)
+        if not _MARKET_PREFIX_RE.fullmatch(market) or not _MARKET_NUMBER_RE.fullmatch(number):
+            raise ValueError(f"invalid market-qualified security code: {code}")
+        return f"{market}.{number}"
+    if not _SIX_DIGIT_RE.fullmatch(value):
+        raise ValueError(f"security code must be six digits or market-qualified: {code}")
+    if value.startswith("6"):
+        return f"sh.{value}"
+    if value.startswith(("000", "001", "002", "003", "300", "301", "302")):
+        return f"sz.{value}"
+    raise ValueError(f"unsupported market code: {code}")
+
+
 def normalize_security_id(code: str) -> str:
     """Return the stable identity used by the standard data merge key.
 
@@ -782,20 +808,7 @@ def normalize_security_id(code: str) -> str:
     """
     if not isinstance(code, str):
         raise ValueError("security code must be a string")
-    value = code.strip().lower()
-    if "." in value:
-        market, number = value.split(".", 1)
-        if (not re.fullmatch(r"[a-z][a-z0-9_-]{0,7}", market)
-                or not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,63}", number)):
-            raise ValueError(f"invalid market-qualified security code: {code}")
-        return f"{market}.{number}"
-    if not re.fullmatch(r"\d{6}", value):
-        raise ValueError(f"security code must be six digits or market-qualified: {code}")
-    if value.startswith("6"):
-        return f"sh.{value}"
-    if value.startswith(("000", "001", "002", "003", "300", "301", "302")):
-        return f"sz.{value}"
-    raise ValueError(f"unsupported market code: {code}")
+    return _normalize_security_id_cached(code)
 
 
 @dataclass(frozen=True)

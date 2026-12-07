@@ -6,12 +6,13 @@ import json
 import math
 import numpy as np
 import re
-from collections.abc import Mapping
+from bisect import bisect_right
+from collections.abc import Mapping, Sequence
 from dataclasses import replace
-from datetime import date, datetime, time, timedelta
+from datetime import date, datetime, time, timedelta, timezone
 from decimal import Decimal
 from hashlib import sha256
-from market import HistoryView
+from market import HistoryView, adjust_calendar, adjust_calendar_ref
 from protocol import (
     Bar,
     DataError,
@@ -320,9 +321,13 @@ def _load_adjusted_panel(data, dataset, *, factor_start, factor_end, code_change
     selected = data.table(daily_dir, filters=filters)
     if selected.num_rows == 0:
         raise AdjustmentCoverageError((CoverageIssue('*', 'missing_source', daily_dir),))
+    source_hashes = (SourceHash(daily_dir, _digest(selected)),)
+    needed_cols = ("code", "date", "open", "high", "low", "close", "volume", "amount", "tradestatus", "name")
+    if all(col in selected.schema.names for col in needed_cols):
+        selected = selected.select(list(needed_cols))
     connection = duckdb.connect()
     connection.register('raw_bars', selected)
-    source_hashes = (SourceHash(daily_dir, _digest(selected)),)
+    del selected
     try:
         changes, identity_hash = _load_code_changes(code_changes_path, read)
     except (OSError, ValueError, TypeError) as exc:
@@ -384,9 +389,11 @@ def _load_adjusted_panel(data, dataset, *, factor_start, factor_end, code_change
                 last = cut - timedelta(days=1)
                 first = min(first, last)
                 code = old
+        # A fact that stops before the window is still usable evidence: the
+        # market-wide ex-rights list can bridge the remainder. Only the *start*
+        # bound is safe to apply here; the end is decided per code below.
         filters = [Filter('kind', 'eq', 'adjust'), Filter('code', 'in', sorted(windows)),
-                   Filter('start', 'le', max(end for _, end in windows.values()).isoformat()),
-                   Filter('end', 'ge', min(start for start, _ in windows.values()).isoformat())]
+                   Filter('start', 'le', max(end for _, end in windows.values()).isoformat())]
         # The requested end bounds the fact's covered range, not its publication
         # time. The fact schema does not establish when a revision became known.
         if as_of is not None:
@@ -397,14 +404,55 @@ def _load_adjusted_panel(data, dataset, *, factor_start, factor_end, code_change
         if as_of is not None:
             current_codes -= {normalize_security_id(change['old_code']) for change in changes
                               if change['effective_date'] <= as_of}
+        # A per-code adjustment fact stops at the day it was collected. The rest
+        # of the window is proven by the market-wide ex-rights list instead: a
+        # dated, checked statement that no security had an event. Absence of
+        # that list is never evidence of absence. ``as_of`` keeps its stricter
+        # rule because a snapshot collected later cannot prove an earlier view.
+        calendar_doc = adjust_calendar(data, dataset) if as_of is None else None
+        if calendar_doc is not None:
+            source_hashes += (SourceHash(adjust_calendar_ref(dataset), _digest(calendar_doc)),)
+        checked_days = set(calendar_doc['days']) if calendar_doc else set()
+        watermark = date.fromisoformat(calendar_doc['known_through']) if calendar_doc else None
+        events_by_code = {}
+        if calendar_doc:
+            for event in calendar_doc['events']:
+                events_by_code.setdefault(normalize_security_id(event['code']), set()).add(
+                    date.fromisoformat(event['ex_date']))
+        aliases = {}
+        for code in windows:
+            chain, seen, cursor = {code}, set(), code
+            while cursor in incoming and cursor not in seen:
+                seen.add(cursor)
+                cursor = normalize_security_id(incoming[cursor][0])
+                chain.add(cursor)
+            aliases[code] = chain
+        cal_iso = [str(day) for day in calendar_strings]
+        unchecked_prefix = [0]
+        for day in cal_iso:
+            unchecked_prefix.append(unchecked_prefix[-1] + (0 if day in checked_days else 1))
+        def calendar_covers(code, end, last):
+            if watermark is None or watermark < last:
+                return False
+            lo = bisect_right(cal_iso, end.isoformat())
+            hi = bisect_right(cal_iso, last.isoformat())
+            if unchecked_prefix[hi] > unchecked_prefix[lo]:
+                return False
+            return not any(any(end < day <= last for day in events_by_code.get(alias, ()))
+                           for alias in aliases.get(code, (code,)))
         for item in coverage:
             window = windows.get(item['code'])
+
             if (window is None or not item.get('start') or not item.get('end') or
-                    date.fromisoformat(item['start']) > window[1] or date.fromisoformat(item['end']) < window[0] or
+                    date.fromisoformat(item['start']) > window[1] or
+                    (date.fromisoformat(item['end']) < window[0] and
+                     not calendar_covers(item['code'], date.fromisoformat(item['end']), window[1])) or
                     (as_of is not None and item['end'] > as_of.isoformat())):
                 continue
             overlapping.setdefault(item['code'], []).append(item)
-            if (date.fromisoformat(item['start']) <= window[0] and date.fromisoformat(item['end']) >= window[1]
+            end = date.fromisoformat(item['end'])
+            proven = end >= window[1] or calendar_covers(item['code'], end, window[1])
+            if (date.fromisoformat(item['start']) <= window[0] and proven
                     and (as_of is None or item['code'] not in current_codes or item['end'] == as_of.isoformat())):
                 eligible.setdefault(item['code'], []).append(item)
         for code, items in eligible.items():
@@ -415,7 +463,6 @@ def _load_adjusted_panel(data, dataset, *, factor_start, factor_end, code_change
                                   for code in candidates)
         prefetched = data.facts(sorted(evidence_names))
         conflicts = set()
-        from bisect import bisect_right
         for security, items in overlapping.items():
             if len(items) < 2 or security not in refs:
                 continue
@@ -531,51 +578,148 @@ def _load_adjusted_panel(data, dataset, *, factor_start, factor_end, code_change
                       for field in ("open", "high", "low", "close", "volume", "amount")}
             traded_bar = np.zeros(shape, dtype=bool)
         bar_issue_counts: dict[tuple[str, str], int] = {}
-        bar_issue_examples: dict[tuple[str, str], str] = {}
+        bar_issue_examples: dict[tuple[str, str], tuple[str, str]] = {}
         checked_bars = 0
         level_codes = _level_series_codes(data)
         code_index = {code: row for row, code in enumerate(symbol_tuple)}
         date_index = {str(day): column for column, day in enumerate(calendar_strings)}
+        is_level_by_row = np.fromiter(
+            (_is_level_series(code, level_codes) for code in symbol_tuple),
+            dtype=bool, count=len(symbol_tuple),
+        )
+        import pyarrow as pa
+        import pyarrow.compute as pc
+        sym_pa = pa.array(symbol_tuple, type=pa.string())
+        date_pa = pa.array([str(day) for day in calendar_strings], type=pa.string())
+        def _numeric_arrow(dtype):
+            return (pa.types.is_floating(dtype) or pa.types.is_integer(dtype)
+                    or pa.types.is_decimal(dtype) or pa.types.is_null(dtype))
+        def _record_row_python(code, day, raw_open, raw_high, raw_low, raw_close, volume, amount, status):
+            code_s, day_s = str(code), str(day)
+            try:
+                numbers = {field: _float_or_nan(value, field, code_s, day_s, positive=False)
+                           for field, value in (
+                    ("open", raw_open), ("high", raw_high),
+                    ("low", raw_low), ("close", raw_close),
+                    ("volume", volume), ("amount", amount),
+                )}
+                prices = tuple(numbers[field] for field in ("open", "high", "low", "close"))
+                traded = _traded_bar(status, prices, numbers['volume'], numbers['amount'],
+                                     level_series=_is_level_series(code_s, level_codes))
+                if arrays is not None:
+                    row, column = code_index[code_s], date_index[day_s]
+                    for field, number in numbers.items(): arrays[field][row, column] = number
+                    traded_bar[row, column] = traded
+            except _BarEvidenceError as exc:
+                reason, detail = exc.reason, str(exc)
+            except (TypeError, ValueError, OverflowError) as exc:
+                reason, detail = "invalid_source_price", str(exc)
+            else:
+                return
+            key = (code_s, reason)
+            bar_issue_counts[key] = bar_issue_counts.get(key, 0) + 1
+            prev = bar_issue_examples.get(key)
+            if prev is None or day_s < prev[0]:
+                bar_issue_examples[key] = (day_s, f"{day_s}: {detail}")
         reader = connection.execute(
             "SELECT code, date, open, high, low, close, volume, amount, tradestatus "
-            "FROM " + source + " ORDER BY code, date", query_params,
-        ).to_arrow_reader(batch_size=100_000)
+            "FROM " + source, query_params,
+        ).to_arrow_reader(batch_size=200_000)
         for batch in reader:
-            columns = batch.to_pydict()
-            for values in zip(*(columns[field] for field in
-                                ("code", "date", "open", "high", "low", "close", "volume", "amount", "tradestatus")),
-                              strict=True):
-                code, day, raw_open, raw_high, raw_low, raw_close, volume, amount, status = values
-                checked_bars += 1
-                code, day = str(code), str(day)
-                try:
-                    numbers = {field: _float_or_nan(value, field, code, day, positive=False)
-                               for field, value in (
-                        ("open", raw_open), ("high", raw_high),
-                        ("low", raw_low), ("close", raw_close),
-                        ("volume", volume), ("amount", amount),
-                    )}
-                    prices = tuple(numbers[field] for field in
-                                   ("open", "high", "low", "close"))
-                    traded = _traded_bar(status, prices, numbers['volume'], numbers['amount'],
-                                         level_series=_is_level_series(code, level_codes))
-                    if arrays is not None:
-                        row, column = code_index[code], date_index[day]
-                        for field, number in numbers.items(): arrays[field][row, column] = number
-                        traded_bar[row, column] = traded
-                except _BarEvidenceError as exc:
-                    reason, detail = exc.reason, str(exc)
-                except (TypeError, ValueError, OverflowError) as exc:
-                    reason, detail = "invalid_source_price", str(exc)
+            n_rows = batch.num_rows
+            if n_rows == 0:
+                continue
+            checked_bars += n_rows
+            schema = batch.schema
+            fast_ok = all(_numeric_arrow(schema.field(f).type)
+                          for f in ("open", "high", "low", "close", "volume", "amount", "tradestatus"))
+            if not fast_ok:
+                columns = batch.to_pydict()
+                for values in zip(*(columns[field] for field in
+                                    ("code", "date", "open", "high", "low", "close", "volume", "amount", "tradestatus")),
+                                  strict=True):
+                    _record_row_python(*values)
+                continue
+            def _to_f64_and_null(col):
+                if pa.types.is_null(col.type):
+                    return np.full(n_rows, np.nan, dtype=np.float64), np.ones(n_rows, dtype=bool)
+                null_mask = col.is_null().to_numpy(zero_copy_only=False)
+                f64 = col if pa.types.is_float64(col.type) else pc.cast(col, pa.float64())
+                arr = f64.to_numpy(zero_copy_only=False)
+                if null_mask.any():
+                    arr = np.where(null_mask, np.nan, arr)
+                return arr, null_mask
+            o_arr, o_null = _to_f64_and_null(batch.column("open"))
+            h_arr, h_null = _to_f64_and_null(batch.column("high"))
+            l_arr, l_null = _to_f64_and_null(batch.column("low"))
+            c_arr, c_null = _to_f64_and_null(batch.column("close"))
+            v_arr, v_null = _to_f64_and_null(batch.column("volume"))
+            a_arr, a_null = _to_f64_and_null(batch.column("amount"))
+            st_arr, st_null = _to_f64_and_null(batch.column("tradestatus"))
+            bad_num = (
+                ((~o_null) & (~np.isfinite(o_arr) | (o_arr < 0.0)))
+                | ((~h_null) & (~np.isfinite(h_arr) | (h_arr < 0.0)))
+                | ((~l_null) & (~np.isfinite(l_arr) | (l_arr < 0.0)))
+                | ((~c_null) & (~np.isfinite(c_arr) | (c_arr < 0.0)))
+                | ((~v_null) & (~np.isfinite(v_arr) | (v_arr < 0.0)))
+                | ((~a_null) & (~np.isfinite(a_arr) | (a_arr < 0.0)))
+            )
+            code_col = batch.column("code")
+            if not pa.types.is_string(code_col.type):
+                code_col = pc.cast(code_col, pa.string())
+            row_idx_pa = pc.index_in(code_col, value_set=sym_pa)
+            row_idx_valid = ~row_idx_pa.is_null().to_numpy(zero_copy_only=False)
+            row_idx = row_idx_pa.fill_null(0).to_numpy(zero_copy_only=False)
+            row_is_level = (is_level_by_row[row_idx] & row_idx_valid) if level_codes else False
+            st_bad = (~st_null) & (~((st_arr == 0.0) | (st_arr == 1.0)))
+            st_zero = (~st_null) & (st_arr == 0.0)
+            v_pos = np.isfinite(v_arr) & (v_arr > 0.0)
+            a_pos = np.isfinite(a_arr) & (a_arr > 0.0)
+            has_turnover = (~st_zero) & (~st_bad) & v_pos & a_pos
+            ohlc_pos = (np.isfinite(o_arr) & (o_arr > 0.0) & np.isfinite(h_arr) & (h_arr > 0.0)
+                        & np.isfinite(l_arr) & (l_arr > 0.0) & np.isfinite(c_arr) & (c_arr > 0.0))
+            vwap = np.divide(a_arr, v_arr, out=np.zeros(n_rows, dtype=np.float64), where=has_turnover)
+            vwap_ok = (l_arr * 0.99 <= vwap) & (vwap <= h_arr * 1.01)
+            if isinstance(row_is_level, np.ndarray):
+                vwap_ok = vwap_ok | row_is_level
+            valid_row = (~bad_num) & (~st_bad) & (
+                (st_zero & (~v_pos) & (~a_pos))
+                | (has_turnover & ohlc_pos & vwap_ok)
+            )
+            if arrays is not None:
+                date_col = batch.column("date")
+                if not pa.types.is_string(date_col.type):
+                    date_col = pc.cast(date_col, pa.string())
+                col_idx = pc.index_in(date_col, value_set=date_pa).to_numpy(zero_copy_only=False)
+                if valid_row.all():
+                    arrays["open"][row_idx, col_idx] = o_arr
+                    arrays["high"][row_idx, col_idx] = h_arr
+                    arrays["low"][row_idx, col_idx] = l_arr
+                    arrays["close"][row_idx, col_idx] = c_arr
+                    arrays["volume"][row_idx, col_idx] = v_arr
+                    arrays["amount"][row_idx, col_idx] = a_arr
+                    traded_bar[row_idx, col_idx] = has_turnover
                 else:
-                    continue
-                key = (code, reason)
-                bar_issue_counts[key] = bar_issue_counts.get(key, 0) + 1
-                bar_issue_examples.setdefault(key, f"{day}: {detail}")
+                    ri, ci = row_idx[valid_row], col_idx[valid_row]
+                    arrays["open"][ri, ci] = o_arr[valid_row]
+                    arrays["high"][ri, ci] = h_arr[valid_row]
+                    arrays["low"][ri, ci] = l_arr[valid_row]
+                    arrays["close"][ri, ci] = c_arr[valid_row]
+                    arrays["volume"][ri, ci] = v_arr[valid_row]
+                    arrays["amount"][ri, ci] = a_arr[valid_row]
+                    traded_bar[ri, ci] = has_turnover[valid_row]
+            if not valid_row.all():
+                bad_pos = np.flatnonzero(~valid_row)
+                bad_batch = batch.take(pa.array(bad_pos))
+                columns = bad_batch.to_pydict()
+                for values in zip(*(columns[field] for field in
+                                    ("code", "date", "open", "high", "low", "close", "volume", "amount", "tradestatus")),
+                                  strict=True):
+                    _record_row_python(*values)
         if bar_issue_counts:
             issues.extend(
                 CoverageIssue(code, reason,
-                              f"{count} row(s); example {bar_issue_examples[(code, reason)]}")
+                              f"{count} row(s); example {bar_issue_examples[(code, reason)][1]}")
                 for (code, reason), count in sorted(bar_issue_counts.items())
             )
         if issues:
@@ -808,7 +952,7 @@ def _load_dataset(data, query):
     # Each requested code/year cache is explicit evidence, including successful empty results.
     coverage_template=inputs['distributions']['template']
     observations=[]; facts={}
-    selected_codes=tuple(panel.symbols) if query.accounting == 'account' else ()
+    selected_codes=tuple(panel.symbols) if query.accounting == 'account' and query.purpose == 'trade' else ()
     # One batched read replaces a query per (security, year) distribution.
     dividend_names=tuple(coverage_template.format(symbol=normalize_security_id(code),year=year)
                          for code in selected_codes
@@ -901,6 +1045,7 @@ def _load_dataset(data, query):
         import pyarrow as pa
         field_data={name:np.full(panel.raw_close.shape,np.nan) for name in extra}
         if daily_extra:
+            import pyarrow.compute as pc
             columns=['code','date',*sorted({spec['column'] for spec in daily_extra.values()})]
             definition = data.definition(bars_dir[5:])
             def day_value(day):
@@ -912,31 +1057,62 @@ def _load_dataset(data, query):
                 kind=table.schema.field(spec['column']).type
                 if not (pa.types.is_integer(kind) or pa.types.is_floating(kind) or pa.types.is_decimal(kind)):
                     raise ValueError('declared field column must be numeric: '+name)
-            codes={normalize_security_id(symbol):i for i,symbol in enumerate(panel.symbols)}
-            dates={day:j for j,day in enumerate(panel.calendar)}
-            seen=set()
-            for row in table.to_pylist():
-                code=normalize_security_id(str(row['code'])); raw_day=row['date']
-                day=raw_day if isinstance(raw_day,date) else date.fromisoformat(raw_day)
-                if code not in codes or day not in dates: raise ValueError('numeric field row outside selected price scope')
-                identity=(code,day)
-                if identity in seen: raise ValueError('duplicate numeric field security/date')
-                seen.add(identity); i,j=codes[code],dates[day]
+            if table.num_rows > 0:
+                codes={normalize_security_id(symbol):i for i,symbol in enumerate(panel.symbols)}
+                n_days=len(panel.calendar)
+                code_dict=table.column('code').combine_chunks().dictionary_encode()
+                dict_vals=code_dict.dictionary.to_pylist()
+                mapped=np.full(len(dict_vals),-1,dtype=np.int32)
+                for idx,raw_code in enumerate(dict_vals):
+                    if raw_code is not None:
+                        row_i=codes.get(normalize_security_id(str(raw_code)))
+                        if row_i is not None:
+                            mapped[idx]=row_i
+                code_null=code_dict.indices.is_null().to_numpy(zero_copy_only=False)
+                row_idx=mapped[code_dict.indices.fill_null(0).to_numpy(zero_copy_only=False)]
+                if code_null.any() or (row_idx < 0).any():
+                    raise ValueError('numeric field row outside selected price scope')
+                date_pa=pa.array([day.isoformat() for day in panel.calendar],type=pa.string())
+                date_col=table.column('date').combine_chunks()
+                if not pa.types.is_string(date_col.type):
+                    date_col=pc.cast(date_col,pa.string())
+                col_idx_pa=pc.index_in(date_col,value_set=date_pa)
+                if col_idx_pa.null_count:
+                    raise ValueError('numeric field row outside selected price scope')
+                col_idx=col_idx_pa.to_numpy(zero_copy_only=False)
+                flat=row_idx.astype(np.int64)*n_days+col_idx.astype(np.int64)
+                if np.unique(flat).size != flat.size:
+                    raise ValueError('duplicate numeric field security/date')
                 for name,spec in daily_extra.items():
-                    value=row[spec['column']]
-                    if value is None or not np.isfinite(float(value)): raise ValueError(f'numeric field missing/nonfinite: {name}, {code}, {day}')
-                    field_data[name][i,j]=float(value)
+                    col=table.column(spec['column']).combine_chunks()
+                    v_null=col.is_null().to_numpy(zero_copy_only=False)
+                    f64=col if pa.types.is_float64(col.type) else pc.cast(col,pa.float64())
+                    vals=f64.to_numpy(zero_copy_only=False)
+                    bad=v_null | (~np.isfinite(vals))
+                    if bad.any():
+                        bad_pos=int(np.flatnonzero(bad)[0])
+                        bad_code=normalize_security_id(panel.symbols[int(row_idx[bad_pos])])
+                        bad_day=panel.calendar[int(col_idx[bad_pos])]
+                        raise ValueError(f'numeric field missing/nonfinite: {name}, {bad_code}, {bad_day}')
+                    field_data[name][row_idx,col_idx]=vals
             for name in daily_extra:
                 if np.any(np.isfinite(panel.raw_close)&~np.isfinite(field_data[name])):
                     raise ValueError('numeric field lacks aligned observed price rows: '+name)
         if facts_extra:
-            from plugins.data import Adapter
+            import pyarrow.compute as pc
+            from plugins.data import _effective, _known_at
             grouped={}
             for name,spec in facts_extra.items(): grouped.setdefault(spec['file'],[]).append(name)
-            fact_rows={name:[] for name in facts_extra}
             codes={normalize_security_id(symbol):i for i,symbol in enumerate(panel.symbols)}
             ids=list(codes)
             aliases=list(dict.fromkeys([*ids,*[code.split('.')[-1] for code in ids]]))
+            tz_shanghai = ZoneInfo('Asia/Shanghai')
+            cal_ord = np.fromiter((day.toordinal() for day in panel.calendar), dtype=np.int64, count=len(panel.calendar))
+            cal_us = np.fromiter(
+                (_dt_us(datetime.combine(day, time(15), tzinfo=tz_shanghai)) for day in panel.calendar),
+                dtype=np.int64, count=len(panel.calendar),
+            )
+            t_len = len(panel.calendar)
             for file_name,names in grouped.items():
                 columns=set()
                 for name in names:
@@ -962,38 +1138,124 @@ def _load_dataset(data, query):
                     kind=table.schema.field(facts_extra[name]['column']).type
                     if not (pa.types.is_integer(kind) or pa.types.is_floating(kind) or pa.types.is_decimal(kind)):
                         raise ValueError('declared fact column must be numeric: '+name)
-                for row in table.to_pylist():
-                    normalized_codes={column:normalize_security_id(str(row[column]))
-                                      for column in code_columns if row[column] is not None}
-                    if not any(code in codes for code in normalized_codes.values()): continue
-                    indexed_row={**row,**normalized_codes}
-                    normalized_values={}
-                    for name in names:
-                        code=normalized_codes.get(facts_extra[name]['code'])
-                        if code not in codes: continue
-                        column_name=facts_extra[name]['column']
-                        value=row[column_name]
-                        if value is None:
-                            normalized_values[column_name]=None
-                            continue
-                        try: number=float(value)
-                        except (TypeError,ValueError,OverflowError) as error:
-                            raise ValueError(f'numeric fact is invalid: {name}, {code}') from error
-                        if not np.isfinite(number):
-                            raise ValueError(f'numeric fact is nonfinite: {name}, {code}')
-                        normalized_values[column_name]=number
-                    indexed_row.update(normalized_values)
-                    for name in names:
-                        if normalized_codes.get(facts_extra[name]['code']) in codes:
-                            fact_rows[name].append(indexed_row)
-            lookup=Adapter.facts({name:{**spec,'type':'number'} for name,spec in facts_extra.items()},fact_rows)
-            for column,day in enumerate(panel.calendar):
-                cutoff=datetime.combine(day,time(15),tzinfo=ZoneInfo('Asia/Shanghai'))
-                for symbol,row in codes.items():
-                    for name in facts_extra:
-                        value=lookup(name,symbol,day,cutoff)
-                        if value is not None:
-                            field_data[name][row,column]=value
+                if table.num_rows == 0:
+                    continue
+                # Normalize unique codes once per code column (instead of per row).
+                code_row_idx = {}
+                for col_name in code_columns:
+                    d_arr = table.column(col_name).combine_chunks().dictionary_encode()
+                    dict_vals = d_arr.dictionary.to_pylist()
+                    mapped = np.full(len(dict_vals), -1, dtype=np.int32)
+                    for idx, raw_code in enumerate(dict_vals):
+                        if raw_code is not None:
+                            norm = normalize_security_id(str(raw_code))
+                            row_i = codes.get(norm)
+                            if row_i is not None:
+                                mapped[idx] = row_i
+                    indices = d_arr.indices
+                    null_mask = indices.is_null().to_numpy(zero_copy_only=False)
+                    idx_np = indices.fill_null(0).to_numpy(zero_copy_only=False)
+                    row_arr = mapped[idx_np]
+                    if null_mask.any():
+                        row_arr = np.where(null_mask, -1, row_arr)
+                    code_row_idx[col_name] = row_arr
+                # Group fields sharing (code, effective, known) so sort/dedup/searchsorted runs once.
+                by_key = {}
+                for name in names:
+                    spec = facts_extra[name]
+                    by_key.setdefault((spec['code'], spec['effective'], spec['known']), []).append(name)
+                for (code_col, eff_col, known_col), group_names in by_key.items():
+                    row_all = code_row_idx[code_col]
+                    keep = row_all >= 0
+                    if not keep.any():
+                        continue
+                    sub_table = table if keep.all() else table.filter(pa.array(keep))
+                    r_sub = row_all if keep.all() else row_all[keep]
+                    # Parse unique effective dates and known timestamps once.
+                    eff_dict = sub_table.column(eff_col).combine_chunks().dictionary_encode()
+                    if eff_dict.indices.null_count:
+                        raise ValueError(f"market fact columns are invalid: {group_names[0]}")
+                    eff_vals = eff_dict.dictionary.to_pylist()
+                    try:
+                        eff_ords = np.fromiter((_effective(v).toordinal() for v in eff_vals),
+                                               dtype=np.int64, count=len(eff_vals))
+                    except (TypeError, ValueError) as error:
+                        raise ValueError(f"market fact columns are invalid: {group_names[0]}") from error
+                    eff_arr = eff_ords[eff_dict.indices.to_numpy(zero_copy_only=False)]
+
+                    knw_dict = sub_table.column(known_col).combine_chunks().dictionary_encode()
+                    if knw_dict.indices.null_count:
+                        raise ValueError(f"market fact columns are invalid: {group_names[0]}")
+                    knw_vals = knw_dict.dictionary.to_pylist()
+                    try:
+                        knw_us_map = np.fromiter((_dt_us(_known_at(v)) for v in knw_vals),
+                                                 dtype=np.int64, count=len(knw_vals))
+                    except (TypeError, ValueError) as error:
+                        raise ValueError(f"market fact columns are invalid: {group_names[0]}") from error
+                    knw_arr = knw_us_map[knw_dict.indices.to_numpy(zero_copy_only=False)]
+
+                    # Validate numeric values before sorting/filling.
+                    val_cols = []
+                    for name in group_names:
+                        col = sub_table.column(facts_extra[name]['column']).combine_chunks()
+                        v_null = col.is_null().to_numpy(zero_copy_only=False)
+                        try:
+                            f64 = col if pa.types.is_float64(col.type) else pc.cast(col, pa.float64())
+                            v_arr = f64.to_numpy(zero_copy_only=False)
+                        except (pa.ArrowInvalid, pa.ArrowNotImplementedError):
+                            raw_list = col.to_pylist()
+                            v_arr = np.empty(len(raw_list), dtype=np.float64)
+                            for pos, raw_v in enumerate(raw_list):
+                                if raw_v is None:
+                                    v_arr[pos] = np.nan
+                                else:
+                                    try:
+                                        v_arr[pos] = float(raw_v)
+                                    except (TypeError, ValueError, OverflowError) as error:
+                                        raise ValueError(f'numeric fact is invalid: {name}, {ids[int(r_sub[pos])]}') from error
+                        bad_nf = (~v_null) & (~np.isfinite(v_arr))
+                        if bad_nf.any():
+                            bad_pos = int(np.flatnonzero(bad_nf)[0])
+                            raise ValueError(f'numeric fact is nonfinite: {name}, {ids[int(r_sub[bad_pos])]}')
+                        val_cols.append((name, v_arr, v_null))
+
+                    order_idx = np.lexsort((knw_arr, eff_arr, r_sub))
+                    r_s = r_sub[order_idx]
+                    eff_s = eff_arr[order_idx]
+                    knw_s = knw_arr[order_idx]
+                    if len(r_s) > 1:
+                        dups = (r_s[1:] == r_s[:-1]) & (eff_s[1:] == eff_s[:-1]) & (knw_s[1:] == knw_s[:-1])
+                        if dups.any():
+                            bad_r = int(r_s[int(np.flatnonzero(dups)[0]) + 1])
+                            raise ValueError(f"duplicate market fact identity: {group_names[0]}, {ids[bad_r]}")
+
+                    starts = np.maximum(
+                        np.searchsorted(cal_ord, eff_s, side='left'),
+                        np.searchsorted(cal_us, knw_s, side='left'),
+                    )
+                    changes = np.flatnonzero(np.diff(r_s)) + 1
+                    seg_starts = np.empty(len(changes) + 1, dtype=np.intp)
+                    seg_starts[0] = 0
+                    seg_starts[1:] = changes
+                    seg_ends = np.empty(len(changes) + 1, dtype=np.intp)
+                    seg_ends[:-1] = changes
+                    seg_ends[-1] = len(r_s)
+                    starts_list = starts.tolist()
+                    seg_bounds = list(zip(r_s[seg_starts].tolist(), seg_starts.tolist(), seg_ends.tolist()))
+                    for name, v_arr, v_null in val_cols:
+                        out = field_data[name]
+                        v_list = v_arr[order_idx].tolist()
+                        n_list = v_null[order_idx].tolist()
+                        for row_i, lo, hi in seg_bounds:
+                            end = t_len
+                            for k in range(hi - 1, lo - 1, -1):
+                                s = starts_list[k]
+                                if s < end:
+                                    if not n_list[k]:
+                                        out[row_i, s:end] = v_list[k]
+                                    end = s
+                                    if end == 0:
+                                        break
     if query.symbols is not None:
         rows={normalize_security_id(symbol):index for index,symbol in enumerate(panel.symbols)}
         absent=[identity for identity in requested_ids if identity not in rows]
@@ -1024,11 +1286,14 @@ def _load_dataset(data, query):
         order=tuple(rows.get(identity) for identity in requested_ids)
         output_symbols=tuple(query.symbols)
         output_by_id=dict(zip(requested_ids,output_symbols))
+        dest_idx=np.fromiter((index for index,old in enumerate(order) if old is not None),dtype=np.intp)
+        src_idx=np.fromiter((old for old in order if old is not None),dtype=np.intp)
         def reorder(values):
             output=np.full((len(order),values.shape[1]),False if values.dtype==bool else np.nan,dtype=values.dtype)
-            for index,old in enumerate(order):
-                if old is not None:output[index]=values[old]
+            if dest_idx.size:
+                output[dest_idx]=values[src_idx]
             return output
+        from core.calculation import FactorEvent, ListingAnchorEvidence
         panel=replace(panel,symbols=output_symbols,
             names=tuple(panel.names[index] if index is not None else symbol for symbol,index in zip(output_symbols,order)),
             raw_open=reorder(panel.raw_open),raw_high=reorder(panel.raw_high),
@@ -1036,9 +1301,11 @@ def _load_dataset(data, query):
             volume=reorder(panel.volume),amount=reorder(panel.amount),
             back_factor=reorder(panel.back_factor),traded_bar=reorder(panel.traded_bar),
             signal_close=reorder(panel.signal_close),
-            factor_events=tuple(replace(event,code=output_by_id[normalize_security_id(event.code)])
+            factor_events=tuple(FactorEvent(output_by_id[normalize_security_id(event.code)],
+                                            event.effective_date, event.fore_factor, event.back_factor)
                                 for event in panel.factor_events),
-            listing_anchors=tuple(replace(anchor,code=output_by_id[normalize_security_id(anchor.code)])
+            listing_anchors=tuple(ListingAnchorEvidence(output_by_id[normalize_security_id(anchor.code)],
+                                                        anchor.listing_date, anchor.source_file, anchor.source_sha256)
                                   for anchor in panel.listing_anchors))
         field_data={name:reorder(values) for name,values in field_data.items()}
     data_hash=canonical_hash({'accounting':query.accounting,'files':market_files,'symbols':panel.symbols,'universe':scope['universe'],
@@ -1205,6 +1472,275 @@ def _prepare_raw_dataset(data, query):
     )
 
 
+_EPOCH_UTC = datetime(1970, 1, 1, tzinfo=timezone.utc)
+
+
+def _dt_us(dt: datetime) -> int:
+    delta = dt.astimezone(timezone.utc) - _EPOCH_UTC
+    return (delta.days * 86400 + delta.seconds) * 1_000_000 + delta.microseconds
+
+
+def _ffill_shifted(values: np.ndarray, valid: np.ndarray) -> np.ndarray:
+    """Most recent valid observation strictly before each column."""
+    n, t = valid.shape
+    out = np.full((n, t), np.nan, dtype=np.float64)
+    if t <= 1:
+        return out
+    idx = np.where(valid[:, :-1], np.arange(t - 1, dtype=np.int32)[None, :], -1)
+    np.maximum.accumulate(idx, axis=1, out=idx)
+    has = idx >= 0
+    rows = np.broadcast_to(np.arange(n, dtype=np.int32)[:, None], (n, t - 1))
+    out[:, 1:][has] = values[rows[has], idx[has]]
+    return out
+
+
+def _as_decimal(value: float) -> Decimal:
+    return Decimal(str(value))
+
+
+def _as_float(value: float) -> float:
+    return value
+
+
+def _as_str(value: float) -> str:
+    return str(value)
+
+
+class _ColumnCellView(Mapping):
+    """Read-only per-(symbol, day) mapping backed directly by columnar matrices."""
+
+    __slots__ = ("_sources", "_field_names", "_row", "_col")
+    _readonly_view = True
+
+    def __init__(self, sources, field_names, row, col):
+        self._sources = sources
+        self._field_names = field_names
+        self._row = row
+        self._col = col
+
+    def __getitem__(self, name):
+        arr = self._sources.get(name)
+        if arr is None:
+            raise KeyError(name)
+        val = float(arr[self._row, self._col])
+        return val if math.isfinite(val) else None
+
+    def __contains__(self, name):
+        return name in self._sources
+
+    def __iter__(self):
+        return iter(self._field_names)
+
+    def __len__(self):
+        return len(self._field_names)
+
+
+class _ColumnFieldsView(Mapping):
+    """Read-only per-day symbol->fields view sharing underlying NumPy arrays."""
+
+    __slots__ = ("_symbols", "_sym_index", "_row_indices", "_sources", "_field_names", "_col")
+    _readonly_view = True
+    _columnar = True
+
+    def __init__(self, symbols, sym_index, row_indices, sources, field_names, col):
+        self._symbols = symbols
+        self._sym_index = sym_index
+        self._row_indices = row_indices
+        self._sources = sources
+        self._field_names = field_names
+        self._col = col
+
+    def __getitem__(self, symbol):
+        row = self._sym_index[symbol]
+        return _ColumnCellView(self._sources, self._field_names, row, self._col)
+
+    def __contains__(self, symbol):
+        return symbol in self._sym_index
+
+    def __iter__(self):
+        return iter(self._symbols)
+
+    def __len__(self):
+        return len(self._symbols)
+
+    def subset(self, symbols):
+        if symbols == self._symbols:
+            return self
+        sym_index = {symbol: self._sym_index[symbol] for symbol in symbols}
+        row_indices = np.fromiter(sym_index.values(), dtype=np.intp, count=len(symbols))
+        return _ColumnFieldsView(symbols, sym_index, row_indices, self._sources, self._field_names, self._col)
+
+
+class _SymbolHistorySeq(Sequence):
+    """Lazy HistoryBar sequence slicing directly into columnar NumPy matrices."""
+
+    __slots__ = ("_sources", "_field_names", "_timestamps", "_row", "_start", "_end")
+
+    def __init__(self, sources, field_names, timestamps, row, start, end):
+        self._sources = sources
+        self._field_names = field_names
+        self._timestamps = timestamps
+        self._row = row
+        self._start = start
+        self._end = end
+
+    def __len__(self):
+        return self._end - self._start
+
+    def __bool__(self):
+        return self._end > self._start
+
+    def __getitem__(self, index):
+        n = self._end - self._start
+        if isinstance(index, slice):
+            s, e, step = index.indices(n)
+            if step == 1:
+                return _SymbolHistorySeq(
+                    self._sources, self._field_names, self._timestamps,
+                    self._row, self._start + s, self._start + e,
+                )
+            return tuple(
+                HistoryBar(self._timestamps[self._start + i],
+                           _ColumnCellView(self._sources, self._field_names, self._row, self._start + i))
+                for i in range(s, e, step)
+            )
+        if index < 0:
+            index += n
+        if index < 0 or index >= n:
+            raise IndexError("history index out of range")
+        col = self._start + index
+        return HistoryBar(self._timestamps[col], _ColumnCellView(self._sources, self._field_names, self._row, col))
+
+    def __iter__(self):
+        sources, names, timestamps, row = self._sources, self._field_names, self._timestamps, self._row
+        for col in range(self._start, self._end):
+            yield HistoryBar(timestamps[col], _ColumnCellView(sources, names, row, col))
+
+    def __eq__(self, other):
+        if isinstance(other, _SymbolHistorySeq):
+            if (self._sources is other._sources and self._field_names == other._field_names
+                    and self._timestamps is other._timestamps and self._row == other._row
+                    and self._start == other._start and self._end == other._end):
+                return True
+            return len(self) == len(other) and all(a == b for a, b in zip(self, other))
+        if isinstance(other, tuple):
+            return len(self) == len(other) and all(a == b for a, b in zip(self, other))
+        return NotImplemented
+
+
+class _ColumnHistoryView(Mapping):
+    """Read-only per-day symbol->HistoryBar sequence backed by columnar matrices."""
+
+    __slots__ = ("_symbols", "_sym_index", "_row_indices", "_sources", "_field_names", "_timestamps", "_start", "_end")
+    _readonly_view = True
+    _columnar = True
+
+    def __init__(self, symbols, sym_index, row_indices, sources, field_names, timestamps, start, end):
+        self._symbols = symbols
+        self._sym_index = sym_index
+        self._row_indices = row_indices
+        self._sources = sources
+        self._field_names = field_names
+        self._timestamps = timestamps
+        self._start = start
+        self._end = end
+
+    def __getitem__(self, symbol):
+        row = self._sym_index[symbol]
+        return _SymbolHistorySeq(self._sources, self._field_names, self._timestamps, row, self._start, self._end)
+
+    def __contains__(self, symbol):
+        return symbol in self._sym_index
+
+    def __iter__(self):
+        return iter(self._symbols)
+
+    def __len__(self):
+        return len(self._symbols)
+
+    def subset(self, symbols):
+        if symbols == self._symbols:
+            return self
+        sym_index = {symbol: self._sym_index[symbol] for symbol in symbols}
+        row_indices = np.fromiter(sym_index.values(), dtype=np.intp, count=len(symbols))
+        return _ColumnHistoryView(
+            symbols, sym_index, row_indices, self._sources,
+            self._field_names, self._timestamps, self._start, self._end,
+        )
+
+
+class _ColumnBarsView(Mapping):
+    """Read-only per-day symbol->Bar mapping backed by execution price columns."""
+
+    __slots__ = ("_symbols", "_sym_index", "_day", "_exec_cols", "_mask")
+    _readonly_view = True
+
+    def __init__(self, symbols, sym_index, day, exec_cols, mask):
+        self._symbols = symbols
+        self._sym_index = sym_index
+        self._day = day
+        self._exec_cols = exec_cols
+        self._mask = mask
+
+    def __getitem__(self, symbol):
+        idx = self._sym_index.get(symbol)
+        if idx is None or not self._mask[idx]:
+            raise KeyError(symbol)
+        o, h, l, c, v, a = self._exec_cols
+        return Bar(symbol, self._day, float(o[idx]), float(h[idx]), float(l[idx]),
+                   float(c[idx]), float(v[idx]), float(a[idx]))
+
+    def __contains__(self, symbol):
+        idx = self._sym_index.get(symbol)
+        return idx is not None and bool(self._mask[idx])
+
+    def __iter__(self):
+        symbols = self._symbols
+        for idx in np.flatnonzero(self._mask):
+            yield symbols[idx]
+
+    def __len__(self):
+        return int(np.count_nonzero(self._mask))
+
+    def __bool__(self):
+        return bool(self._mask.any())
+
+
+class _ColumnScalarView(Mapping):
+    """Read-only per-day symbol->scalar mapping with lazy type conversion."""
+
+    __slots__ = ("_symbols", "_sym_index", "_values", "_mask", "_convert")
+    _readonly_view = True
+
+    def __init__(self, symbols, sym_index, values, mask, convert):
+        self._symbols = symbols
+        self._sym_index = sym_index
+        self._values = values
+        self._mask = mask
+        self._convert = convert
+
+    def __getitem__(self, symbol):
+        idx = self._sym_index.get(symbol)
+        if idx is None or not self._mask[idx]:
+            raise KeyError(symbol)
+        return self._convert(float(self._values[idx]))
+
+    def __contains__(self, symbol):
+        idx = self._sym_index.get(symbol)
+        return idx is not None and bool(self._mask[idx])
+
+    def __iter__(self):
+        symbols = self._symbols
+        for idx in np.flatnonzero(self._mask):
+            yield symbols[idx]
+
+    def __len__(self):
+        return int(np.count_nonzero(self._mask))
+
+    def __bool__(self):
+        return bool(self._mask.any())
+
+
 def _prepare_dataset(data, query):
     if query.price_basis == "raw":
         return _prepare_raw_dataset(data, query)
@@ -1212,70 +1748,65 @@ def _prepare_dataset(data, query):
     panel, calendar, account_inputs, hashes, data_hash, policy, account_hash, field_data, scope, plugins = _load_dataset(data, query)
     end_index = max(index for index, day in enumerate(calendar[:-1]) if day <= query.end)
     run_calendar = calendar[:end_index + 2]
+    t_len = end_index + 1
     amount_liquidity = Calculation.own_day_rolling_mean(panel.amount, LIQUIDITY_WINDOW, panel.traded_bar)
     volume_liquidity = Calculation.own_day_rolling_mean(panel.volume, LIQUIDITY_WINDOW, panel.traded_bar)
-    history = {symbol: [] for symbol in panel.symbols}
     sources = {"open": panel.raw_open, "high": panel.raw_high, "low": panel.raw_low,
                "close": panel.raw_close, "volume": panel.volume, "amount": panel.amount,
                "signal_close": panel.signal_close, **field_data}
-    last_marks, last_liquidity, last_volume = {}, {}, {}
+    field_names = tuple(query.fields)
+    query_sources = {name: sources[name] for name in field_names}
+    symbols = tuple(panel.symbols)
+    sym_index = {symbol: row for row, symbol in enumerate(symbols)}
+    tz_shanghai = ZoneInfo("Asia/Shanghai")
+    timestamps = tuple(datetime.combine(day, time(15), tzinfo=tz_shanghai) for day in run_calendar[:-1])
+
+    complete = np.isfinite(sources[EXECUTION_FIELDS[0]][:, :t_len])
+    for name in EXECUTION_FIELDS[1:]:
+        complete &= np.isfinite(sources[name][:, :t_len])
+    active = (complete & panel.traded_bar[:, :t_len]) if query.accounting == "research" else complete
+
+    prev_close = _ffill_shifted(panel.raw_close[:, :t_len], active)
+    prev_close_mask = np.isfinite(prev_close)
+    adv_valid = active & np.isfinite(amount_liquidity[:, :t_len])
+    prev_adv = _ffill_shifted(amount_liquidity[:, :t_len], adv_valid)
+    open_adv_mask = active & np.isfinite(prev_adv)
+    vol_valid = active & np.isfinite(volume_liquidity[:, :t_len])
+    prev_vol = _ffill_shifted(volume_liquidity[:, :t_len], vol_valid)
+    open_vol_mask = active & np.isfinite(prev_vol)
+    is_research = query.accounting == "research"
+    bf_mask = np.isfinite(panel.back_factor[:, :t_len]) if is_research else None
+
+    exec_mats = tuple(sources[name] for name in EXECUTION_FIELDS)
     prepared = []
     for column, day in enumerate(run_calendar[:-1]):
-        at = datetime.combine(day, time(15), tzinfo=ZoneInfo("Asia/Shanghai"))
-        session = {name: _session_values(array, column) for name, array in sources.items()}
-        traded = panel.traded_bar[:, column].tolist()
-        amount_adv = _session_values(amount_liquidity, column)
-        volume_adv = _session_values(volume_liquidity, column)
-        back_factors = (_session_values(panel.back_factor, column)
-                        if query.accounting == "research" else None)
-        # A bar needs every execution field. Asking per symbol walked six
-        # columns through Python once per symbol per session; the same answer
-        # for the whole cross-section is one vector pass per field.
-        complete = np.isfinite(sources[EXECUTION_FIELDS[0]][:, column])
-        for name in EXECUTION_FIELDS[1:]:
-            complete &= np.isfinite(sources[name][:, column])
-        complete = complete.tolist()
-        fields, bars, opening, closing = {}, {}, {}, {}
-        opening_adv, closing_adv, opening_volume20, closing_volume20 = {}, {}, {}, {}
-        for row, symbol in enumerate(panel.symbols):
-            selected = {name: session[name][row] for name in query.fields}
-            history[symbol].append(HistoryBar(at, selected))
-            fields[symbol] = selected
-            if query.accounting == 'research' and not traded[row]:
-                continue
-            if not complete[row]:
-                continue
-            execution = [session[name][row] for name in EXECUTION_FIELDS]
-            bars[symbol] = Bar(symbol, day, *execution)
-            opening[symbol] = Decimal(str(session["open"][row]))
-            closing[symbol] = Decimal(str(session["close"][row]))
-            if symbol in last_liquidity:
-                opening_adv[symbol] = last_liquidity[symbol]
-            if symbol in last_volume:
-                opening_volume20[symbol] = last_volume[symbol]
-            if amount_adv[row] is not None:
-                closing_adv[symbol] = Decimal(str(amount_adv[row]))
-            if volume_adv[row] is not None:
-                closing_volume20[symbol] = Decimal(str(volume_adv[row]))
-        frame = MarketFrame(
-            at, "CN_EQUITY", fields,
-            {"next_session": run_calendar[column + 1].isoformat(),
-             **({'back_factors':{symbol:str(back_factors[row])
-                                 for row,symbol in enumerate(panel.symbols)
-                                 if back_factors[row] is not None}}
-                if query.accounting == 'research' else {})},
-            HistoryView.window(history, column + 1, query.history),
+        at = timestamps[column]
+        active_col = active[:, column]
+        exec_cols = tuple(mat[:, column] for mat in exec_mats)
+        fields_view = _ColumnFieldsView(symbols, sym_index, None, query_sources, field_names, column)
+        start_col = max(0, column + 1 - query.history)
+        history_view = _ColumnHistoryView(
+            symbols, sym_index, None, query_sources, field_names, timestamps, start_col, column + 1,
         )
+        context = {"next_session": run_calendar[column + 1].isoformat()}
+        if is_research:
+            context["back_factors"] = _ColumnScalarView(
+                symbols, sym_index, panel.back_factor[:, column], bf_mask[:, column], _as_str,
+            )
+        frame = MarketFrame(at, "CN_EQUITY", fields_view, context, history_view)
         prepared.append(HistoryDay(
-            day, frame, bars, dict(last_marks), opening, closing,
-            opening_adv, closing_adv, calendar[column - 1] if column else date.min,
-            account_inputs[day], opening_volume20,
+            day,
+            frame,
+            _ColumnBarsView(symbols, sym_index, day, exec_cols, active_col),
+            _ColumnScalarView(symbols, sym_index, prev_close[:, column], prev_close_mask[:, column], _as_float),
+            _ColumnScalarView(symbols, sym_index, panel.raw_open[:, column], active_col, _as_decimal),
+            _ColumnScalarView(symbols, sym_index, panel.raw_close[:, column], active_col, _as_decimal),
+            _ColumnScalarView(symbols, sym_index, prev_adv[:, column], open_adv_mask[:, column], _as_decimal),
+            _ColumnScalarView(symbols, sym_index, amount_liquidity[:, column], adv_valid[:, column], _as_decimal),
+            calendar[column - 1] if column else date.min,
+            account_inputs[day],
+            _ColumnScalarView(symbols, sym_index, prev_vol[:, column], open_vol_mask[:, column], _as_decimal),
         ))
-        last_marks.update({symbol: float(value) for symbol, value in closing.items()})
-        last_liquidity.update(closing_adv)
-        last_volume.update(closing_volume20)
-    for symbol, rows in history.items():
-        history[symbol] = tuple(rows)
     plugin_provenance = None
     if plugins:
         prepared, plugin_provenance = _apply_signal_plugins(prepared, plugins, query.start, query.end)

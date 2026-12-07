@@ -110,8 +110,9 @@ function ModuleCard({item, onRefresh, busy, controls}: {
           <div className="task-head">
             <span className="task-label" title={task.id ? `${task.label} · ${task.id}` : task.label}>{task.label}</span>
             <span className="task-count">
+              {task.phase === 'publish' ? '写入 · ' : task.phase === 'fetch' ? '采集 · ' : ''}
               {measured ? `${task.done}/${task.total} · ${pctLabel}` : '进行中'}
-              {!!task.records && <span className="task-written"> · 已补 {task.records.toLocaleString()} 行</span>}
+              {!!task.records && <span className="task-written"> · 已处理 {task.records.toLocaleString()} 行</span>}
             </span>
           </div>
           {/* One reading, one bar. total=0 is indeterminate: omit aria-valuenow

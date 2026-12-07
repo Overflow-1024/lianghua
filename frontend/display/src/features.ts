@@ -21,6 +21,7 @@ const defs:Record<string,{input:object;mode?:'write';changes?:Operation['changes
  'radar.flow':{input:object({day:text,q:text,limit:{type:'integer',minimum:1,maximum:500},min_ratio:{type:'number',exclusiveMinimum:1},min_amount:{type:'number',minimum:0},min_breadth:{type:'integer',minimum:1}},[])},
  'radar.intraday':{input:object({day:text,codes:{type:'array',items:text}},[])},
  'radar.daily':{input:object({days:{type:'integer',minimum:1,maximum:120},min_ratio:{type:'number',exclusiveMinimum:1},min_amount:{type:'number',minimum:0},min_breadth:{type:'integer',minimum:1}},[])},
+ 'radar.vix':{input:object()},
  'collection.sources':{input:object()},
  'collection.sync':{input:object({id:text,input:{type:'object'}}),mode:'write'},
  'collection.schedule':{input:object({id:text,enabled:boolean,interval_seconds:{type:'integer',minimum:30},input:{type:'object'}}),mode:'write'},
@@ -55,6 +56,10 @@ const defs:Record<string,{input:object;mode?:'write';changes?:Operation['changes
  'data.check':{input:object()},'collection.repair':{input:object({id:text}),mode:'write'},'collection.repair_job':{input:object()},
  'cli.backtest':{input:object({config:text}),mode:'write'},
  'cli.predict':{input:object({config:text,account:text})},
+ 'paper.report':{input:object()},
+ // One replay exceeds the transport budget, so the day is advanced as a job
+ // and the page polls paper.report: a slow replay never decides a day.
+ 'paper.advance':{input:object({config:text,end:text},['config']),mode:'write'},
  'collection.describe':{input:object()},
  'collection.inspect':{input:object({source_id:text,codes:{type:'array',items:text},start:text,end:text,fields:{type:'array',items:text}},['source_id'])},
  'collection.run':{input:{oneOf:[object({market:text,command:{enum:['range','latest','check','status']},data:{type:'array',items:text},codes:{type:'array',items:text},fields:{type:'array',items:text},start:text,end:text,refresh:boolean},['market','command']),{type:'object',required:['source_id'],properties:{source_id:text},not:{required:['market']},additionalProperties:true}]},mode:'write'},

@@ -60,6 +60,13 @@ class Views:
     def _column(self, name, columns):
         return self._name(name) if name in columns else 'NULL'
 
+    def _declared(self, name):
+        """The columns a table declares, without reading a row of it."""
+        try:
+            return set(self.data.definition(name).columns)
+        except (DataError, KeyError, TypeError, AttributeError):
+            return set()
+
     def _table_facts(self, tables, date_field, *, with_fields=True):
         fact = {'rows': 0, 'symbols': 0, 'first_date': None, 'last_date': None,
                 'columns': set(), 'field_stats': {}, 'missing': not tables}
@@ -90,6 +97,18 @@ class Views:
         return fact
 
     def _daily_fact(self, tables):
+        # A close-only series is not a bar. Index levels, an FX rate and a total
+        # return series are stored as daily rows too, and unioning them into the
+        # exchange's table made 10,474 of their rows read as "open is missing"
+        # and every one of them as "price is invalid" -- a permanent alarm that
+        # pointed at the data instead of at the join. Only tables that carry the
+        # OHLC price fields are bars; a bar missing just its amount/volume is
+        # still a bar (incomplete, and reported as such), but a level with only
+        # a close is a different series and must stay out of the union.
+        price_fields = ("open", "high", "low", "close")
+        execution = tuple(reference for reference in tables
+                          if set(price_fields) <= self._declared(reference[5:]))
+        tables = execution or tables
         fact = self._table_facts(tables, 'date', with_fields=False)
         fact.update(duplicate_keys=0, invalid_price_rows=0,
                     missing_fields={name: 0 for name in EXECUTION_FIELDS},
@@ -102,17 +121,24 @@ class Views:
         if not tables:
             return fact
         source, columns = self._source(tables), fact['columns']
-        expressions = ['count(*) - count(DISTINCT (code, date)) AS duplicates']
+        status, volume, amount = (self._column(name, columns) for name in ('tradestatus', 'volume', 'amount'))
+        # A suspended session has no volume and no amount to report. Counting
+        # those NULLs as missing fields turns every trading halt into a data
+        # fault: 8,465 rows were reported broken although `tradestatus = 0`
+        # says the market itself declared them untraded. Judge the fields only
+        # where the market says something traded.
+        active = f'coalesce({status}, 1) <> 0' if status != 'NULL' else 'true'
+        expressions = ['count(*) - count(DISTINCT (code, date)) AS duplicates',
+                       f'count(*) FILTER (WHERE {active}) AS active']
         for index, name in enumerate(EXECUTION_FIELDS):
             field = self._column(name, columns)
-            expressions.extend((f'count({field}) AS n{index}',
+            expressions.extend((f'count({field}) FILTER (WHERE {active}) AS n{index}',
                 f'100.0 * avg(CASE WHEN {field} IS NOT NULL THEN 1.0 ELSE 0.0 END) AS c{index}',
                 f'count(DISTINCT CASE WHEN {field} IS NOT NULL THEN code END) AS s{index}'))
         prices = ('open', 'high', 'low', 'close')
         invalid = ' OR '.join(f'{self._name(name)} IS NULL OR {self._name(name)} <= 0' for name in prices)
         invalid = invalid + ' OR high < low' if set(prices) <= columns else 'false'
         expressions.append(f'count(*) FILTER (WHERE {invalid}) AS invalid')
-        status, volume, amount = (self._column(name, columns) for name in ('tradestatus', 'volume', 'amount'))
         expressions.extend((
             f'count(*) FILTER (WHERE {status}=0 AND (coalesce({volume},0)>0 OR coalesce({amount},0)>0)) AS suspended',
             f'count(*) FILTER (WHERE {status}=1 AND (coalesce({volume},0)<=0 OR coalesce({amount},0)<=0)) AS trading',
@@ -120,7 +146,7 @@ class Views:
             f"count({self._column('close_hfq', columns)}) AS adjusted"))
         row = self._rows('SELECT ' + ', '.join(expressions) + ' FROM ' + source)[0]
         for index, name in enumerate(EXECUTION_FIELDS):
-            fact['missing_fields'][name] = fact['rows'] - row[f'n{index}']
+            fact['missing_fields'][name] = row['active'] - row[f'n{index}']
             fact['field_coverage'][name] = row[f'c{index}'] if name in columns else None
             fact['field_symbols'][name] = row[f's{index}']
         fact.update(duplicate_keys=row['duplicates'], invalid_price_rows=row['invalid'],
@@ -139,9 +165,19 @@ class Views:
             count(*) AS rows, count(DISTINCT code) AS symbols FROM {source} GROUP BY 1 ORDER BY 1""")
         fact['yearly'] = {str(row['year']): {'rows': row['rows'], 'symbols': row['symbols']} for row in yearly}
         if {'code', 'date', 'amount', 'volume', 'low', 'high', 'close'} <= columns:
+            # The check asks whether amount/volume lands inside the day's price
+            # range, which only means something for a traded share. An index
+            # level has an amount in the aggregate and a "price" that is a
+            # divisor, so it fails the comparison every day it exists and
+            # reports nine healthy index series as a data fault. The security
+            # table is only there once a catalogue has been collected, and a
+            # store without one still deserves the check.
+            traded = ' AND code IN (SELECT reference FROM fact_security)' \
+                if self._declared('fact_security') else ''
             rows = self._rows(f"""SELECT code, count(*) AS rows, min(date) AS first_date,
                 max(date) AS last_date, median(amount/volume/close) AS median_vwap_close_ratio
                 FROM {source} WHERE volume>0 AND amount>0 AND low>0 AND high>0 AND close>0
+                {traded}
                 AND (amount/volume < low*0.99 OR amount/volume > high*1.01)
                 GROUP BY code ORDER BY rows DESC, code""")
             fact['price_basis_issues'] = [{**row, 'first_date': str(row['first_date']),

@@ -3,6 +3,7 @@ import {useOperation} from './interaction/model';
 import {DEFAULT_LIST, go, useRoute} from './app/router';
 import type {Route} from './app/router';
 import Data from './apple/Data';
+import Paper from './apple/Paper';
 import Market from './apple/Market';
 import Radar from './apple/Radar';
 import Result from './apple/Result';
@@ -13,6 +14,7 @@ import {Icon} from './apple/ui';
 import './apple/theme.css';
 
 const NAV: {id: string; label: string; icon: string; route: Route}[] = [
+  {id: 'paper', label: '实盘', icon: 'result', route: {name: 'paper'}},
   {id: 'market', label: '行情', icon: 'market', route: {name: 'market'}},
   {id: 'strategies', label: '策略研究', icon: 'strategies', route: {name: 'strategies', list: DEFAULT_LIST}},
   {id: 'radar', label: '雷达', icon: 'radar', route: {name: 'radar'}},
@@ -26,7 +28,7 @@ const NAV: {id: string; label: string; icon: string; route: Route}[] = [
 // Every strategy screen still belongs to one section, so the sidebar can say
 // where you are even when the second level is a detail.
 const SECTION: Record<Route['name'], string> = {
-  market: 'market', radar: 'radar', radarTarget: 'radar', data: 'data',
+  paper: 'paper', market: 'market', radar: 'radar', radarTarget: 'radar', data: 'data',
   strategies: 'strategies', strategy: 'strategies', newRun: 'strategies', run: 'strategies',
 };
 
@@ -40,7 +42,7 @@ export default function Workspace() {
   return <div className="apple">
     <header className="topbar">
       {/* The words, not the money, are the way home. */}
-      <a className="brand" href="#/market"><span className="brand-mark" />量研 <span className="faint" style={{fontWeight: 400, fontSize: 12}}>Quant Terminal</span></a>
+      <a className="brand" href="#/market"><span className="brand-mark" />量研</a>
       <div className="topmeta">
         <span className={`dot${online ? '' : ' off'}`} />
         <span>{online ? '服务已连接' : '服务状态待确认'}</span>
@@ -61,7 +63,8 @@ export default function Workspace() {
         </div>
       </aside>
 
-      <main className={`content${route.name === 'data' ? ' console-page' : ''}`} data-od-id="workspace">
+      <main className={`content${route.name === 'data' ? ' console-page' : route.name === 'paper' ? ' paper-page' : ''}`} data-od-id="workspace">
+        {route.name === 'paper' && <Paper />}
         {route.name === 'market' && <Market />}
         {route.name === 'strategies' && <Strategies list={route.list} />}
         {route.name === 'strategy' && <StrategyDetail strategyKey={route.key} />}

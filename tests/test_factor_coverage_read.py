@@ -5,7 +5,7 @@ import numpy as np
 
 from tests.test_adjusted_panel import AdjustedPanelTests, _bar, _sha256_json, FACTOR_START
 from core.calculation import AdjustmentCoverageError
-from market import fact_ref
+from market import adjust_calendar_ref, fact_ref, save_adjust_calendar
 from market.reader import _load_adjusted_panel
 
 
@@ -85,3 +85,97 @@ class FactorCoverageReadTests(AdjustedPanelTests):
             'effective_date': '2020-01-02', 'factor_basis_continuity_verified': True}]})
         panel = self.read_at('2020-01-03', as_of=date(2020, 1, 2))
         self.assertEqual(set(panel.symbols), {'600000', '600001'})
+
+
+class CalendarCoverageTests(FactorCoverageReadTests):
+    """The dated market-wide list proves the gap after a per-code fact stops."""
+
+    def save_calendar(self, days, through, events=()):
+        document = {
+            'schema': 1, 'start': days[0], 'known_through': through,
+            'days': {day: 0 for day in days},
+            'events': [{'code': code, 'ex_date': day, 'cash': None,
+                        'bonus': None, 'transfer': None, 'report': None}
+                       for code, day in events],
+            'skipped': 0, 'reported': len(events), 'source': 'fixture',
+            'collected_at': '2020-01-06T00:00:00+00:00',
+        }
+        save_adjust_calendar(self.data, 'fixture', document)
+        return adjust_calendar_ref('fixture')
+
+    def _stale_setup(self):
+        self.write_bars([
+            _bar('2020-01-02', close=10, open_=10, high=11, low=9),
+            _bar('2020-01-03', close=11, open_=11, high=12, low=10),
+            _bar('2020-01-06', close=12, open_=12, high=13, low=11),
+        ])
+        return self.save_adjustment('sh.600000', '2020-01-03', event='2020-01-02')
+
+    def test_checked_absence_unlocks_stale_per_code_fact(self):
+        fact = self._stale_setup()
+        reference = self.save_calendar(
+            ['2020-01-02', '2020-01-03', '2020-01-06'], '2020-01-06')
+        panel = self.read_at('2020-01-06')
+        np.testing.assert_allclose(panel.signal_close[0], [10, 11, 12])
+        self.assertIn(fact, [item.path for item in panel.source_hashes])
+        self.assertIn(reference, [item.path for item in panel.source_hashes])
+
+    def test_watermark_shorter_than_window_stays_rejected(self):
+        self._stale_setup()
+        self.save_calendar(['2020-01-02', '2020-01-03', '2020-01-06'], '2020-01-03')
+        with self.assertRaises(AdjustmentCoverageError) as caught:
+            self.read_at('2020-01-06')
+        self.assertIn(('600000', 'missing_factor_cache'),
+                      {(issue.code, issue.reason) for issue in caught.exception.issues})
+
+    def test_event_inside_gap_stays_rejected(self):
+        self._stale_setup()
+        self.save_calendar(['2020-01-02', '2020-01-03', '2020-01-06'], '2020-01-06',
+                           events=[('sh.600000', '2020-01-06')])
+        with self.assertRaises(AdjustmentCoverageError):
+            self.read_at('2020-01-06')
+
+    def test_as_of_does_not_borrow_a_later_calendar(self):
+        self._stale_setup()
+        self.save_calendar(['2020-01-02', '2020-01-03', '2020-01-06'], '2020-01-06')
+        with self.assertRaises(AdjustmentCoverageError):
+            self.read_at('2020-01-06', as_of=date(2020, 1, 6))
+
+    def test_unchecked_session_is_not_absence(self):
+        self._stale_setup()
+        self.save_calendar(['2020-01-02', '2020-01-03'], '2020-01-06')
+        with self.assertRaises(AdjustmentCoverageError):
+            self.read_at('2020-01-06')
+
+    def test_short_top_up_keeps_the_sessions_already_checked(self):
+        """A two-day refresh must not erase the weeks before it."""
+        self._stale_setup()
+        self.save_calendar(['2020-01-02', '2020-01-03'], '2020-01-03')
+        self.save_calendar(['2020-01-03', '2020-01-06'], '2020-01-06')
+        panel = self.read_at('2020-01-06')
+        np.testing.assert_allclose(panel.signal_close[0], [10, 11, 12])
+
+    def test_detached_top_up_cannot_advance_the_watermark(self):
+        """Evidence from an unconnected later window proves nothing about the gap."""
+        self._stale_setup()
+        self.save_calendar(['2020-01-02', '2020-01-03'], '2020-01-03')
+        self.save_calendar(['2020-01-06', '2020-01-07'], '2020-01-07')
+        with self.assertRaises(AdjustmentCoverageError):
+            self.read_at('2020-01-06')
+
+    def test_decision_day_after_the_last_fact_is_bridged_by_the_calendar(self):
+        """A one-day window starts after the fact stops; the list still proves it."""
+        self.write_bars([_bar('2020-01-06', close=12, open_=12, high=13, low=11)])
+        self.save_adjustment('sh.600000', '2020-01-03', event='2020-01-02')
+        self.save_calendar(['2020-01-02', '2020-01-03', '2020-01-06'], '2020-01-06')
+        panel = self.read_at('2020-01-06')
+        np.testing.assert_allclose(panel.signal_close[0], [12])
+
+    def test_decision_day_after_the_last_fact_still_needs_a_checked_gap(self):
+        self.write_bars([_bar('2020-01-06', close=12, open_=12, high=13, low=11)])
+        self.save_adjustment('sh.600000', '2020-01-03', event='2020-01-02')
+        self.save_calendar(['2020-01-02', '2020-01-03'], '2020-01-03')
+        with self.assertRaises(AdjustmentCoverageError):
+            self.read_at('2020-01-06')
+
+

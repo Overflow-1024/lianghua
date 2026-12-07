@@ -1,8 +1,9 @@
 import type {ReactNode} from 'react';
 
-export type ViewId = 'market' | 'strategies' | 'result' | 'data' | 'run';
+export type ViewId = 'paper' | 'market' | 'strategies' | 'result' | 'data' | 'run';
 
 const paths: Record<string, string> = {
+  paper: 'M4 8h16v11H4zM4 8l2-3h12l2 3M8 13h8',
   market: 'M3 17l5-6 4 3 5-8 4 4',
   strategies: 'M4 19V5m0 14h16M8 15v-4m4 4V8m4 7v-6',
   radar: 'M12 12l6-6m2 6a8 8 0 1 1-8-8m4 8a4 4 0 1 1-4-4',
@@ -32,7 +33,7 @@ export function PageHead({eyebrow, title, subtitle, actions}: {
 }
 
 export function Card({title, hint, extra, children, className, flush, id}: {
-  title?: string; hint?: ReactNode; extra?: ReactNode; children: ReactNode;
+  title?: ReactNode; hint?: ReactNode; extra?: ReactNode; children: ReactNode;
   className?: string; flush?: boolean; id?: string;
 }) {
   return <section className={`card${flush ? ' flush' : ''}${className ? ' ' + className : ''}`} data-od-id={id}>

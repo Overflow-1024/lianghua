@@ -6,6 +6,7 @@ from copy import deepcopy
 from datetime import date
 from decimal import Decimal
 from hashlib import sha256
+import io
 import json
 from pathlib import Path
 from urllib.parse import quote
@@ -36,13 +37,88 @@ def fact_ref(kind, code, start=None, end=None, year=None):
                              for v in (kind, code, start, end, year))
 
 
+# The market-wide ex-rights list. A per-code adjustment fact proves what happened
+# *up to* the day it was collected; the three weeks after that are unproven, and
+# proving them one security at a time is what made the factor watermark lag. One
+# daily list answers the same question for the whole market at once, so it is
+# stored as a single dated object rather than as one fact per security.
+ADJUST_CALENDAR = 'adjust_calendar'
+
+
+def adjust_calendar_ref(dataset):
+    return 'config:' + ADJUST_CALENDAR + '/' + dataset
+
+
+def adjust_calendar(data, dataset):
+    """The stored ex-rights list, or ``None`` when nothing has been written."""
+    try:
+        value = data.object(adjust_calendar_ref(dataset))
+    except DataError as error:
+        if error.code == 'missing':
+            return None
+        raise
+    if not isinstance(value, dict) or value.get('schema') != 1:
+        raise ValueError('adjust calendar schema is invalid')
+    if not isinstance(value.get('known_through'), str):
+        raise ValueError('adjust calendar watermark is missing')
+    if not isinstance(value.get('days'), dict) or not isinstance(value.get('events'), list):
+        raise ValueError('adjust calendar body is malformed')
+    return value
+
+
+def save_adjust_calendar(data, dataset, value):
+    """Store the ex-rights list by *union*, never by replacement.
+
+    The list is accumulated evidence: every checked session stays checked, and
+    the watermark may only move forward while the covered sessions stay
+    contiguous. Replacing it made a two-day top-up erase three weeks of proof,
+    which is indistinguishable from never having checked them.
+    """
+    if not isinstance(value, dict) or value.get('schema') != 1:
+        raise ValueError('adjust calendar schema is invalid')
+    if not isinstance(value.get('known_through'), str):
+        raise ValueError('adjust calendar watermark is missing')
+    if not isinstance(value.get('days'), dict) or not isinstance(value.get('events'), list):
+        raise ValueError('adjust calendar body is malformed')
+    existing = adjust_calendar(data, dataset)
+    if existing is not None:
+        days = {**existing['days'], **value['days']}
+        seen = {(item.get('code'), item.get('ex_date')) for item in existing['events']}
+        events = list(existing['events']) + [item for item in value['events']
+                                             if (item.get('code'), item.get('ex_date')) not in seen]
+        first = min(value['days']) if value['days'] else value['known_through']
+        contiguous = first <= existing['known_through']
+        value = {**value,
+                 'start': min(existing.get('start') or value.get('start') or first, first),
+                 'known_through': max(existing['known_through'], value['known_through'])
+                                  if contiguous else existing['known_through'],
+                 'days': days,
+                 'events': sorted(events, key=lambda item: (str(item.get('ex_date')), str(item.get('code'))))}
+    return data.save_config(ADJUST_CALENDAR + '/' + dataset, value)
+
+
+class _HashSink(io.RawIOBase):
+    __slots__ = ('_hasher',)
+
+    def __init__(self, hasher):
+        self._hasher = hasher
+
+    def writable(self):
+        return True
+
+    def write(self, data):
+        self._hasher.update(data)
+        return len(data)
+
+
 def digest(value):
     from storage import canonical
     if isinstance(value, pa.Table):
-        sink = pa.BufferOutputStream()
-        with pa.ipc.new_stream(sink, value.schema) as writer:
-            writer.write_table(value.combine_chunks())
-        return sha256(sink.getvalue()).hexdigest()
+        hasher = sha256()
+        table = value.combine_chunks() if any(col.num_chunks > 1 for col in value.columns) else value
+        with pa.ipc.new_stream(pa.PythonFile(_HashSink(hasher), mode='w'), table.schema) as writer:
+            writer.write_table(table)
+        return hasher.hexdigest()
     return sha256(canonical(value).encode()).hexdigest()
 
 
@@ -127,6 +203,19 @@ class DataBus:
         collecting or backtesting module should reach for mid-run.
         """
         return self._store.compact(name)
+
+    def compact_bulk(self, threshold=None):
+        """Merge every bulk table that has collected more parts than it should.
+
+        The collector calls this at a job boundary: it is the only place that
+        knows a run has finished, and the store is the only place that knows
+        how many files each table ended up with.
+        """
+        return self._store.compact_bulk(threshold)
+
+    def verify(self, name=None):
+        """Audit row counts and logical keys on disk. A store capability."""
+        return self._store.verify(name)
 
     def transaction(self, *, readonly=False):
         return self._store.transaction(readonly=readonly)
@@ -296,10 +385,23 @@ class DataBus:
     def save_calendar(self, dataset, value):
         _calendar_facts(value)
         with self.transaction():
-            for table in ('calendar_sessions', 'calendar_coverage'):
-                self.delete(TableQuery(table, (Filter('dataset', 'eq', dataset),)))
-            self.put_rows('calendar_sessions', [{'dataset': dataset, 'session': d} for d in value['sessions']], keys=('dataset', 'session'))
-            self.put_rows('calendar_coverage', [{'dataset': dataset, **v} for v in value['coverage']], keys=('dataset', 'start', 'end'))
+            filters = (Filter('dataset', 'eq', dataset),)
+            have_days = set(self.scan(TableQuery('calendar_sessions', filters, ('session',))).table.column('session').to_pylist())
+            want_days = set(value['sessions'])
+            for stale in sorted(have_days - want_days):
+                self.delete(TableQuery('calendar_sessions', (*filters, Filter('session', 'eq', stale))))
+            if want_days - have_days:
+                self.put_rows('calendar_sessions',
+                              [{'dataset': dataset, 'session': d} for d in sorted(want_days - have_days)],
+                              keys=('dataset', 'session'))
+            have_spans = {(r['start'], r['end']) for r in self.scan(
+                TableQuery('calendar_coverage', filters, ('start', 'end'))).table.to_pylist()}
+            want_spans = {(v['start'], v['end']) for v in value['coverage']}
+            if have_spans != want_spans:
+                self.delete(TableQuery('calendar_coverage', filters))
+                if value['coverage']:
+                    self.put_rows('calendar_coverage', [{'dataset': dataset, **v} for v in value['coverage']],
+                                  keys=('dataset', 'start', 'end'))
 
     def save_config(self, name, value):
         self.put_rows('configurations', [{'id': name, 'settings': json.dumps(value, ensure_ascii=False, allow_nan=False)}], keys=('id',), refresh=True)
@@ -450,15 +552,22 @@ class DataBus:
             by_reference = {}
             for record in records:
                 by_reference.setdefault(record['reference'], []).append(record)
+            nt_cache = {}
+            converters = {'float': float, 'int': int, 'Decimal': Decimal}
             for identity in rows:
                 items = by_reference.get(identity['reference'], [])
                 if len(items) != identity['record_count']:
                     raise DataError('data_corrupt', 'fact row count differs from committed coverage')
                 try:
                     for row in items:
-                        numeric_types = json.loads(row.pop('_numeric_types')) if '_numeric_types' in row else {}
-                        for column, name in numeric_types.items():
-                            row[column] = {'float': float, 'int': int, 'Decimal': Decimal}[name](row[column])
+                        raw_nt = row.pop('_numeric_types', None)
+                        if raw_nt is not None:
+                            numeric_types = nt_cache.get(raw_nt)
+                            if numeric_types is None:
+                                numeric_types = json.loads(raw_nt)
+                                nt_cache[raw_nt] = numeric_types
+                            for column, name in numeric_types.items():
+                                row[column] = converters[name](row[column])
                 except (TypeError, ValueError, ArithmeticError, KeyError):
                     if strict:
                         raise DataError('data_corrupt', 'fact payload is not readable: ' + identity['reference'])

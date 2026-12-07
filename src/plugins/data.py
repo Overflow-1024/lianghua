@@ -4,9 +4,9 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass
-from datetime import date, datetime, time
+from datetime import date, datetime, time, timezone
 from decimal import Decimal
-from bisect import bisect_right
+from bisect import bisect_left, bisect_right
 from numbers import Real
 from types import MappingProxyType
 from zoneinfo import ZoneInfo
@@ -15,10 +15,70 @@ import re
 
 import numpy as np
 from core.calculation import AllocationLimits
-from protocol import HistoryResult, RegistrationRecord
+from protocol import Filter, HistoryResult, RegistrationRecord
 
 
 _MARKET_OPS = {"eq", "ne", "gt", "gte", "lt", "lte", "in", "between"}
+_EPOCH_UTC = datetime(1970, 1, 1, tzinfo=timezone.utc)
+
+
+def _dt_us(dt: datetime) -> int:
+    delta = dt.astimezone(timezone.utc) - _EPOCH_UTC
+    return (delta.days * 86400 + delta.seconds) * 1_000_000 + delta.microseconds
+
+
+def _ffill_matrix(values: np.ndarray, valid: np.ndarray) -> np.ndarray:
+    """Most recent valid observation at or before each column."""
+    n, t = valid.shape
+    out = np.full((n, t), np.nan, dtype=np.float64)
+    if t == 0:
+        return out
+    idx = np.where(valid, np.arange(t, dtype=np.int32)[None, :], -1)
+    np.maximum.accumulate(idx, axis=1, out=idx)
+    has = idx >= 0
+    rows = np.broadcast_to(np.arange(n, dtype=np.int32)[:, None], (n, t))
+    out[has] = values[rows[has], idx[has]]
+    return out
+
+
+def _ffill_shifted_matrix(values: np.ndarray, valid: np.ndarray) -> np.ndarray:
+    """Most recent valid observation strictly before each column."""
+    n, t = valid.shape
+    out = np.full((n, t), np.nan, dtype=np.float64)
+    if t <= 1:
+        return out
+    idx = np.where(valid[:, :-1], np.arange(t - 1, dtype=np.int32)[None, :], -1)
+    np.maximum.accumulate(idx, axis=1, out=idx)
+    has = idx >= 0
+    rows = np.broadcast_to(np.arange(n, dtype=np.int32)[:, None], (n, t - 1))
+    out[:, 1:][has] = values[rows[has], idx[has]]
+    return out
+
+
+def _eval_numeric_matrix(values: np.ndarray, condition: Mapping) -> np.ndarray:
+    """Vectorized numeric predicate on a float64 (N, T) matrix; non-finite -> False."""
+    op, expected = condition["op"], condition["value"]
+    finite = np.isfinite(values)
+    if op == "in":
+        targets = np.asarray([float(v) for v in expected], dtype=np.float64)
+        return finite & np.isin(values, targets)
+    if op == "between":
+        low, high = float(expected[0]), float(expected[1])
+        return finite & (values >= low) & (values <= high)
+    exp = float(expected)
+    if op == "eq":
+        return finite & (values == exp)
+    if op == "ne":
+        return finite & (values != exp)
+    if op == "gt":
+        return finite & (values > exp)
+    if op == "gte":
+        return finite & (values >= exp)
+    if op == "lt":
+        return finite & (values < exp)
+    if op == "lte":
+        return finite & (values <= exp)
+    raise ValueError("unsupported market filter operator")
 
 
 def _known_at(value):
@@ -139,9 +199,52 @@ def _matches(actual, condition, kind):
     }[op]()
 
 
+def _paint_bitemporal_mask(records_by_row, n_rows, days_list, cutoffs_list,
+                           mask, condition, kind):
+    """Apply one bitemporal filter onto boolean (N, D) ``mask`` in-place.
+
+    Because both ``days_list`` and ``cutoffs_list`` are strictly increasing,
+    a record ``(eff_ord, knw_us, value)`` becomes visible at the exact session
+    ``t_vis = max(bisect_left(days_list, eff_ord), bisect_left(cutoffs_list, knw_us))``.
+    Scanning each symbol's records sorted ascending by ``(eff_ord, knw_us)`` from
+    the back paints every winning interval in O(R log D) without per-day scans.
+    """
+    d_len = len(days_list)
+    active_rows = np.flatnonzero(mask.any(axis=1))
+    if not active_rows.size:
+        return
+    for row_i in active_rows.tolist():
+        recs = records_by_row.get(row_i)
+        if not recs:
+            mask[row_i, :] = False
+            continue
+        cond_ok = np.zeros(d_len, dtype=bool)
+        end = d_len
+        for idx in range(len(recs) - 1, -1, -1):
+            eff_ord, knw_us, value = recs[idx]
+            s = bisect_left(days_list, eff_ord)
+            if s < end:
+                k = bisect_left(cutoffs_list, knw_us)
+                if k > s:
+                    s = k
+            if s < end:
+                if value is not None and mask[row_i, s:end].any():
+                    if _matches(value, condition, kind):
+                        cond_ok[s:end] = True
+                end = s
+                if end == 0:
+                    break
+        mask[row_i] &= cond_ok
+
+
 def _resolve_eligible(market, registry, days, symbols, daily_values,
-                      membership_rows, fact_rows=None):
-    """Resolve daily close and opening eligibility using only known evidence."""
+                      membership_rows, fact_rows=None, *, columnar_daily=None):
+    """Resolve daily close and opening eligibility using only known evidence.
+
+    Unifies index membership, daily fields, and bitemporal facts onto one
+    vectorized interval-paint mask over (N_symbols, N_days), replacing the
+    former O(D * M + D * N * C) Python loops with exact bitemporal equivalence.
+    """
     from protocol import _market_selection
 
     selection = _market_selection(market)
@@ -170,7 +273,8 @@ def _resolve_eligible(market, registry, days, symbols, daily_values,
     known_column = members.get("known")
     included_column = members.get("included")
     codes = selection.get("codes")
-    if codes is not None and not set(codes) <= set(symbols):
+    symbols_set = set(symbols)
+    if codes is not None and not set(codes) <= symbols_set:
         raise ValueError("market codes are outside available source data")
     index = selection.get("index")
     if index is not None and not (code_column and effective_column
@@ -182,24 +286,7 @@ def _resolve_eligible(market, registry, days, symbols, daily_values,
     if index is not None and not any(row.get(index_column) == index for row in membership_rows):
         raise ValueError("market membership data is missing")
     fact_rows = fact_rows or {}
-    daily_index = {}
-    for field_name, spec in fields.items():
-        if spec.get("source") != "daily":
-            continue
-        column = spec.get("column")
-        for observed_day, rows in daily_values.items():
-            for code, values in rows.items():
-                cell = values.get(column)
-                if cell is not None:
-                    if not isinstance(cell, Mapping) or "value" not in cell or "known_at" not in cell:
-                        raise ValueError(f"market daily field needs value and known_at: {field_name}")
-                    daily_index.setdefault((field_name, code), []).append(
-                        (observed_day, _known_at(cell["known_at"]), cell["value"]))
-    daily_dates = {}
-    for key, records in daily_index.items():
-        records.sort(key=lambda item: item[0])
-        daily_dates[key] = tuple(item[0] for item in records)
-    fact_value_index = Adapter.facts(fields, fact_rows)
+
     conditions = selection.get("filters", ())
     for condition in conditions:
         spec = fields.get(condition["field"])
@@ -223,82 +310,219 @@ def _resolve_eligible(market, registry, days, symbols, daily_values,
                 ("code", "column", "effective", "known")):
             raise ValueError("market fact field needs code, value, effective and known columns")
 
-    def active_members(day, cutoff, selected_index):
-        grouped = {}
-        for row in membership_rows:
-            if selected_index is None:
-                if index_column and row.get(index_column) not in (None, ""):
-                    continue
-            elif row.get(index_column) != selected_index:
-                continue
-            code = row.get(code_column)
-            effective = _effective(row.get(effective_column))
-            known = _known_at(row.get(known_column))
-            if code not in symbols or effective > day or known > cutoff:
-                continue
-            prior = grouped.get(code)
-            if prior is None or (effective, known) > prior[:2]:
-                included = row.get(included_column)
-                if type(included) is not bool:
-                    raise ValueError("market membership included value must be boolean")
-                grouped[code] = (effective, known, included)
-        if not grouped:
-            raise ValueError(f"index membership history is missing at {cutoff.isoformat()}")
-        return {code for code, state in grouped.items() if state[2]}
+    # Validate fact rows (including duplicate identity check) up front for all
+    # declared fact fields present in fact_rows, matching Adapter.facts semantics.
+    fact_by_field_code = {}
+    fact_seen = set()
+    for field_name, spec in fields.items():
+        if spec.get("source") != "facts":
+            continue
+        for row in fact_rows.get(field_name, ()):
+            if not isinstance(row, Mapping):
+                raise ValueError("market fact row is invalid")
+            try:
+                code = row[spec["code"]]
+                if not isinstance(code, str) or not code:
+                    raise ValueError("market fact code is invalid")
+                eff = _effective(row[spec["effective"]])
+                knw = _known_at(row[spec["known"]])
+                val = row[spec["column"]]
+            except (KeyError, TypeError, ValueError) as error:
+                raise ValueError(f"market fact columns are invalid: {field_name}") from error
+            full_id = (field_name, code, eff, knw)
+            if full_id in fact_seen:
+                raise ValueError(f"duplicate market fact identity: {field_name}, {code}")
+            fact_seen.add(full_id)
+            fact_by_field_code.setdefault((field_name, code), []).append(
+                (eff.toordinal(), _dt_us(knw), val))
 
-    def fact_value(field, code, day, cutoff):
-        spec = fields[field]
-        if spec["source"] == "daily":
-            key = (field, code)
-            records = daily_index.get(key, ())
-            position = bisect_right(daily_dates.get(key, ()), day) - 1
-            while position >= 0:
-                observed, known, value = records[position]
-                if known <= cutoff:
-                    return value
-                position -= 1
-            return None
-        return fact_value_index(field, code, day, cutoff)
-
-    def for_time(day, cutoff):
-        candidates = static_members if index is None else static_members & active_members(day, cutoff, index)
-        result = []
-        for code in ordered:
-            if code not in candidates:
+    # Validate dict-backed daily_values when provided (non-columnar callers).
+    daily_by_field_code = {}
+    if daily_values:
+        for field_name, spec in fields.items():
+            if spec.get("source") != "daily":
                 continue
-            if all((value := fact_value(condition["field"], code, day, cutoff)) is not None
-                   and _matches(value, condition, fields[condition["field"]]["type"])
-                   for condition in conditions):
-                result.append(code)
-        return tuple(result)
+            column = spec.get("column")
+            for observed_day, rows in daily_values.items():
+                eff_ord = observed_day.toordinal()
+                for code, values in rows.items():
+                    cell = values.get(column)
+                    if cell is not None:
+                        if not isinstance(cell, Mapping) or "value" not in cell or "known_at" not in cell:
+                            raise ValueError(f"market daily field needs value and known_at: {field_name}")
+                        daily_by_field_code.setdefault((field_name, code), []).append(
+                            (eff_ord, _dt_us(_known_at(cell["known_at"])), cell["value"]))
 
-    # Only the index membership is a function of the session. The code pattern
-    # tests the code itself, so its verdict is a property of the dataset, not of
-    # the day; resolving it inside the loop re-ran one match per symbol per
-    # session (twice: opening and closing) for an answer that never changed.
     ordered = codes if codes is not None else symbols
     pattern = registry.get("code_pattern")
     static_members = set(ordered)
     if pattern is not None:
         static_members = {code for code in static_members if re.fullmatch(pattern, code)}
+    active_ordered = tuple(code for code in ordered if code in static_members)
+
+    if index is None and not conditions:
+        return {day: active_ordered for day in days}, {day: active_ordered for day in days}
+
+    n_active = len(active_ordered)
+    d_len = len(days)
+    sym_to_row = {code: i for i, code in enumerate(active_ordered)}
+    days_list = [day.toordinal() for day in days]
+    close_dts = [datetime.combine(day, closing_time, zone) for day in days]
+    open_dts = [datetime.combine(day, opening_time, zone) for day in days]
+    close_us = [_dt_us(dt) for dt in close_dts]
+    open_us = [_dt_us(dt) for dt in open_dts]
+
+    if index is not None:
+        # Group membership records by code across all dataset symbols (checking
+        # coverage across `symbols`, while only painting rows in `active_ordered`).
+        mem_by_code = {}
+        for row in membership_rows:
+            if row.get(index_column) != index:
+                continue
+            code = row.get(code_column)
+            eff = _effective(row.get(effective_column))
+            knw = _known_at(row.get(known_column))
+            if code not in symbols_set:
+                continue
+            mem_by_code.setdefault(code, []).append(
+                (eff.toordinal(), _dt_us(knw), row.get(included_column)))
+
+        def paint_membership(cutoffs_list, cutoffs_dt):
+            mask = np.zeros((n_active, d_len), dtype=bool)
+            any_seen = np.zeros(d_len, dtype=bool)
+            for code, recs in mem_by_code.items():
+                recs.sort(key=lambda item: (item[0], item[1]))
+                row_i = sym_to_row.get(code, -1)
+                end = d_len
+                for idx in range(len(recs) - 1, -1, -1):
+                    eff_ord, knw_us, included = recs[idx]
+                    s = bisect_left(days_list, eff_ord)
+                    if s < end:
+                        k = bisect_left(cutoffs_list, knw_us)
+                        if k > s:
+                            s = k
+                    if s < end:
+                        if type(included) is not bool:
+                            raise ValueError("market membership included value must be boolean")
+                        any_seen[s:end] = True
+                        if row_i >= 0 and included:
+                            mask[row_i, s:end] = True
+                        end = s
+                        if end == 0:
+                            break
+            if not any_seen.all():
+                missing_t = int(np.flatnonzero(~any_seen)[0])
+                raise ValueError(f"index membership history is missing at {cutoffs_dt[missing_t].isoformat()}")
+            return mask
+
+        close_mask = paint_membership(close_us, close_dts)
+        open_mask = paint_membership(open_us, open_dts)
+    else:
+        close_mask = np.ones((n_active, d_len), dtype=bool)
+        open_mask = np.ones((n_active, d_len), dtype=bool)
+
+    col_daily = columnar_daily or {}
+    sorted_cache = {}
+
+    def _row_records(source_map, field_name):
+        cached = sorted_cache.get((id(source_map), field_name))
+        if cached is not None:
+            return cached
+        by_row = {}
+        for row_i, code in enumerate(active_ordered):
+            recs = source_map.get((field_name, code))
+            if recs:
+                recs.sort(key=lambda item: (item[0], item[1]))
+                by_row[row_i] = recs
+        sorted_cache[(id(source_map), field_name)] = by_row
+        return by_row
+
+    for condition in conditions:
+        field_name = condition["field"]
+        spec = fields[field_name]
+        kind = spec["type"]
+        if spec["source"] == "daily" and field_name in col_daily:
+            c_vals, o_vals = col_daily[field_name]
+            close_mask &= _eval_numeric_matrix(c_vals, condition)
+            open_mask &= _eval_numeric_matrix(o_vals, condition)
+            continue
+        source_map = daily_by_field_code if spec["source"] == "daily" else fact_by_field_code
+        by_row = _row_records(source_map, field_name)
+        _paint_bitemporal_mask(by_row, n_active, days_list, close_us, close_mask, condition, kind)
+        _paint_bitemporal_mask(by_row, n_active, days_list, open_us, open_mask, condition, kind)
 
     closing, opening = {}, {}
-    for day in days:
-        close_at = datetime.combine(day, closing_time, zone)
-        open_at = datetime.combine(day, opening_time, zone)
-        closing[day] = for_time(day, close_at)
-        opening[day] = for_time(day, open_at)
+    for t, day in enumerate(days):
+        closing[day] = tuple(active_ordered[i] for i in np.flatnonzero(close_mask[:, t]).tolist())
+        opening[day] = tuple(active_ordered[i] for i in np.flatnonzero(open_mask[:, t]).tolist())
     return closing, opening
 
 
-def _market_table(data, binding, label):
+def _market_table(data, binding, label, *, filters=()):
     from protocol import DataError
 
     if (not isinstance(binding, Mapping) or not isinstance(binding.get("source"), str)
             or not binding["source"].strip()):
         raise DataError("market_data_invalid", f"market {label} source binding is invalid")
     reference = data.source(binding["source"], "records")
-    return reference, data.table(reference)
+    return reference, data.table(reference, filters=filters)
+
+
+def _load_columnar_daily_bars(data, dataset_id, columns, symbols_norm, days):
+    """Load extra daily bar columns (e.g. isST, tradestatus) directly into (N, T) float64 arrays."""
+    import pyarrow as pa
+    import pyarrow.compute as pc
+    from protocol import normalize_security_id
+
+    manifest = data.manifest(dataset_id)
+    bars_ref = manifest["inputs"]["bars"]
+    definition = data.definition(bars_ref[5:])
+    missing = [col for col in columns if col not in definition.columns]
+    if missing:
+        raise ValueError(f"daily bar column is not available: {missing[0]}")
+    date_is_date = definition.columns["date"] == "DATE"
+    start_val = days[0] if date_is_date else days[0].isoformat()
+    end_val = days[-1] if date_is_date else days[-1].isoformat()
+    aliases = sorted({alias for code in symbols_norm for alias in (code, code.split(".")[-1])})
+    table = data.table(
+        bars_ref,
+        columns=["code", "date", *columns],
+        filters=(Filter("code", "in", aliases), Filter("date", "ge", start_val), Filter("date", "le", end_val)),
+    )
+    n_syms, n_days = len(symbols_norm), len(days)
+    matrices = {col: np.full((n_syms, n_days), np.nan, dtype=np.float64) for col in columns}
+    if table.num_rows == 0:
+        return bars_ref, matrices
+    sym_map = {code: idx for idx, code in enumerate(symbols_norm)}
+    code_dict = table.column("code").combine_chunks().dictionary_encode()
+    mapped = np.full(len(code_dict.dictionary), -1, dtype=np.int32)
+    for idx, raw_code in enumerate(code_dict.dictionary.to_pylist()):
+        if raw_code is not None:
+            row_i = sym_map.get(normalize_security_id(str(raw_code)))
+            if row_i is not None:
+                mapped[idx] = row_i
+    row_idx = mapped[code_dict.indices.fill_null(0).to_numpy(zero_copy_only=False)]
+    date_pa = pa.array([d.isoformat() for d in days], type=pa.string())
+    date_col = table.column("date").combine_chunks()
+    if not pa.types.is_string(date_col.type):
+        date_col = pc.cast(date_col, pa.string())
+    col_idx_pa = pc.index_in(date_col, value_set=date_pa)
+    col_valid = ~col_idx_pa.is_null().to_numpy(zero_copy_only=False)
+    col_idx = col_idx_pa.fill_null(0).to_numpy(zero_copy_only=False)
+    keep = (row_idx >= 0) & col_valid
+    if keep.any():
+        ri, ci = row_idx[keep], col_idx[keep]
+        for col in columns:
+            arr_col = table.column(col).combine_chunks()
+            if pa.types.is_null(arr_col.type):
+                continue
+            null_mask = arr_col.is_null().to_numpy(zero_copy_only=False)
+            f64 = arr_col if pa.types.is_float64(arr_col.type) else pc.cast(arr_col, pa.float64())
+            vals = f64.to_numpy(zero_copy_only=False)
+            if null_mask.any():
+                vals = np.where(null_mask, np.nan, vals)
+            matrices[col][ri, ci] = vals[keep]
+    return bars_ref, matrices
 
 
 def _prepare_market(data, query, dataset):
@@ -340,31 +564,113 @@ def _prepare_market(data, query, dataset):
     days = tuple(record.trade_date for record in dataset.records)
     used_fields = {condition["field"] for condition in query.market.get("filters", ())}
     fields = entry.get("fields", {})
-    daily = {}
-    for record in dataset.records:
-        daily[record.trade_date] = {
-            normalize(symbol): {
-                spec["column"]: {"value": values.get(spec["column"]),
-                                 "known_at": datetime.combine(
-                                     record.trade_date,
-                                     time.fromisoformat(entry["session_close"]),
-                                     ZoneInfo(entry["timezone"]),
-                                 ).isoformat()}
-                for name, spec in fields.items() if name in used_fields
-                and isinstance(spec, Mapping) and spec.get("source") == "daily"
-            }
-            for symbol, values in record.frame.fields.items()
-        }
+    daily_specs = tuple(
+        (name, spec) for name, spec in fields.items()
+        if name in used_fields and isinstance(spec, Mapping) and spec.get("source") == "daily"
+    )
     source_hashes = {"registry/market": sha256(json.dumps(
         entry, sort_keys=True, separators=(",", ":")).encode()).hexdigest()}
 
-    def read_rows(binding, label):
-        reference, table = _market_table(data, binding, label)
+    selection = dict(query.market)
+    if selection.get("codes") is not None:
+        selection["codes"] = tuple(normalize(code) for code in selection["codes"])
+    norm_symbols = tuple(symbol_map)
+    pattern = entry.get("code_pattern")
+    ordered_norm = selection["codes"] if selection.get("codes") is not None else norm_symbols
+    if pattern is not None:
+        active_norm = tuple(c for c in ordered_norm if re.fullmatch(pattern, c))
+    else:
+        active_norm = ordered_norm
+
+    daily = {}
+    columnar_daily = {}
+    if daily_specs:
+        first_fields = dataset.records[0].frame.fields if dataset.records else None
+        is_columnar = (
+            getattr(first_fields, "_columnar", False)
+            and all(spec.get("type") == "number" for _, spec in daily_specs)
+            and time.fromisoformat(entry["session_open"]) < time.fromisoformat(entry["session_close"])
+        )
+        if is_columnar:
+            src = first_fields._sources
+            sym_idx = first_fields._sym_index
+            t_len = len(days)
+            missing_cols = sorted({spec["column"] for _, spec in daily_specs if spec["column"] not in src})
+            extra_mats = {}
+            if missing_cols:
+                try:
+                    bars_ref, extra_mats = _load_columnar_daily_bars(
+                        data, query.dataset, missing_cols, active_norm, days)
+                    source_hashes[bars_ref] = data.evidence(bars_ref)
+                except (KeyError, TypeError, ValueError) as error:
+                    raise DataError("market_data_missing", str(error)) from error
+            active_rows = None
+            if any(spec["column"] in src for _, spec in daily_specs):
+                try:
+                    active_rows = np.fromiter(
+                        (sym_idx[symbol_map[c]] for c in active_norm),
+                        dtype=np.intp, count=len(active_norm),
+                    )
+                except KeyError:
+                    is_columnar = False
+            if is_columnar:
+                for field_name, spec in daily_specs:
+                    col = spec["column"]
+                    if col in src:
+                        raw_mat = np.asarray(src[col][active_rows, :t_len], dtype=np.float64)
+                    else:
+                        raw_mat = extra_mats[col]
+                    valid = np.isfinite(raw_mat)
+                    columnar_daily[field_name] = (
+                        _ffill_matrix(raw_mat, valid),
+                        _ffill_shifted_matrix(raw_mat, valid),
+                    )
+        if not columnar_daily:
+            tz = ZoneInfo(entry["timezone"])
+            close_t = time.fromisoformat(entry["session_close"])
+            # Also support reading non-queried daily bar columns (e.g. isST) on raw/non-columnar datasets.
+            missing_cols = sorted({
+                spec["column"] for _, spec in daily_specs
+                if dataset.records and any(spec["column"] not in values for values in dataset.records[0].frame.fields.values())
+            })
+            extra_mats = {}
+            if missing_cols:
+                try:
+                    bars_ref, extra_mats = _load_columnar_daily_bars(
+                        data, query.dataset, missing_cols, norm_symbols, days)
+                    source_hashes[bars_ref] = data.evidence(bars_ref)
+                except (KeyError, TypeError, ValueError):
+                    extra_mats = {}
+            norm_pos = {c: i for i, c in enumerate(norm_symbols)}
+            for t, record in enumerate(dataset.records):
+                known_iso = datetime.combine(record.trade_date, close_t, tz).isoformat()
+                day_map = {}
+                for symbol, values in record.frame.fields.items():
+                    code = normalize(symbol)
+                    row_cells = {}
+                    for _, spec in daily_specs:
+                        col = spec["column"]
+                        if col in values:
+                            val = values.get(col)
+                        elif col in extra_mats and code in norm_pos:
+                            raw_v = float(extra_mats[col][norm_pos[code], t])
+                            val = raw_v if np.isfinite(raw_v) else None
+                        else:
+                            val = None
+                        row_cells[col] = {"value": val, "known_at": known_iso}
+                    day_map[code] = row_cells
+                daily[record.trade_date] = day_map
+
+    def read_rows(binding, label, *, filters=()):
+        reference, table = _market_table(data, binding, label, filters=filters)
         source_hashes[reference] = data.evidence(reference)
         return tuple(table.to_pylist())
 
     member_binding = entry.get("members") if query.market.get("index") is not None else None
-    membership = () if member_binding is None else read_rows(member_binding, "membership")
+    member_filters = ()
+    if member_binding is not None and isinstance(member_binding, Mapping) and member_binding.get("index"):
+        member_filters = (Filter(member_binding["index"], "eq", query.market["index"]),)
+    membership = () if member_binding is None else read_rows(member_binding, "membership", filters=member_filters)
     if membership and entry.get("code_normalizer"):
         for row in membership:
             if member_binding.get("code") not in row:
@@ -380,12 +686,10 @@ def _prepare_market(data, query, dataset):
                 for row in facts[field_name]:
                     row[spec["code"]] = normalize(str(row[spec["code"]]))
     try:
-        selection = dict(query.market)
-        if selection.get("codes") is not None:
-            selection["codes"] = tuple(normalize(code) for code in selection["codes"])
         selected, opening = Adapter.eligible(
             selection, {**entry, "members": member_binding}, days,
-            tuple(symbol_map), daily, membership, facts,
+            norm_symbols, daily, membership, facts,
+            columnar_daily=columnar_daily or None,
         )
         normalized_codes = query.market.get("codes")
         if normalized_codes is not None:
@@ -399,18 +703,36 @@ def _prepare_market(data, query, dataset):
 
     records = []
     counts = {}
+    current_cache = {}
+    opening_cache = {}
     for record in dataset.records:
-        current = tuple(symbol_map[code] for code in selected[record.trade_date])
-        opening_symbols = tuple(symbol_map[code] for code in opening[record.trade_date])
-        fields = {symbol: record.frame.fields[symbol] for symbol in current}
-        history = record.frame.history
-        missing = fields.keys() - history.keys()
-        if missing:
-            raise KeyError(next(symbol for symbol in fields if symbol in missing))
+        sel_codes = selected[record.trade_date]
+        current = current_cache.get(sel_codes)
+        if current is None:
+            current = tuple(symbol_map[code] for code in sel_codes)
+            current_cache[sel_codes] = current
+        open_codes = opening[record.trade_date]
+        opening_symbols = opening_cache.get(open_codes)
+        if opening_symbols is None:
+            opening_symbols = tuple(symbol_map[code] for code in open_codes)
+            opening_cache[open_codes] = opening_symbols
+        src_fields = record.frame.fields
+        src_history = record.frame.history
+        if hasattr(src_fields, "subset") and hasattr(src_history, "subset"):
+            fields = src_fields.subset(current)
+            history_view = src_history.subset(current)
+        else:
+            fields = (src_fields.subset(current) if hasattr(src_fields, "subset")
+                      else {symbol: src_fields[symbol] for symbol in current})
+            history_keys = set(src_history)
+            missing = [symbol for symbol in fields if symbol not in history_keys]
+            if missing:
+                raise KeyError(missing[0])
+            history_view = HistoryView(fields, src_history.__getitem__)
         frame = replace(
             record.frame,
             fields=fields,
-            history=HistoryView(fields, history.__getitem__),
+            history=history_view,
         )
         records.append(replace(record, frame=frame, opening_eligible=opening_symbols))
         counts[record.trade_date.isoformat()] = len(current)
@@ -565,18 +887,26 @@ class Adapter:
             return tuple(code for code in symbols if re.fullmatch(pattern, normalize(code)))
         if not isinstance(binding, Mapping):
             raise ValueError("market membership data is missing")
-        _, table = _market_table(data, binding, "membership")
+        code_key, index_key = binding.get("code"), binding.get("index")
+        included_key = binding.get("included")
+        mem_filters = []
+        if index_key:
+            mem_filters.append(Filter(index_key, "eq", index))
+        if included_key:
+            mem_filters.append(Filter(included_key, "eq", True))
+        _, table = _market_table(data, binding, "membership", filters=tuple(mem_filters))
         rows = table.to_pylist()
         zone = ZoneInfo(entry["timezone"])
-        code_key, index_key = binding.get("code"), binding.get("index")
         index_codes = []
+        seen_ids = set()
         for row in rows:
             if not isinstance(row, Mapping) or not isinstance(row.get(code_key), str):
                 raise ValueError("market membership code is invalid")
-            if row.get(binding.get("included")) is not True:
+            if row.get(included_key) is not True:
                 continue
             code = row[code_key]
-            if pattern is not None and not re.fullmatch(pattern, normalize(code)):
+            norm_code = normalize(code)
+            if pattern is not None and not re.fullmatch(pattern, norm_code):
                 continue
             try:
                 if _effective(row.get(binding.get("effective"))) > end:
@@ -585,22 +915,22 @@ class Adapter:
                     continue
             except (TypeError, ValueError):
                 raise ValueError("market membership effective/known dates are invalid")
-            if (row.get(index_key) == index
-                    and normalize(code) not in {normalize(item) for item in index_codes}):
+            if row.get(index_key) == index and norm_code not in seen_ids:
+                seen_ids.add(norm_code)
                 index_codes.append(code)
         if codes is not None:
             base = list(codes)
-            allowed = set(index_codes)
-            allowed_by_id = {normalize(code): code for code in allowed}
+            allowed_by_id = {normalize(code): code for code in index_codes}
             return tuple(allowed_by_id[normalize(code)] for code in base
                          if normalize(code) in allowed_by_id)
         return tuple(index_codes)
 
     @classmethod
     def eligible(cls, market, registry, days, symbols, daily_values,
-                 membership_rows, fact_rows=None):
+                 membership_rows, fact_rows=None, *, columnar_daily=None):
         return _resolve_eligible(market, registry, days, symbols, daily_values,
-                                 membership_rows, fact_rows)
+                                 membership_rows, fact_rows,
+                                 columnar_daily=columnar_daily)
 
     @staticmethod
     def facts(fields, fact_rows):
